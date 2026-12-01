@@ -1,0 +1,209 @@
+"""Unified Research Memory with full evidence provenance.
+
+Directive 5:
+  - never mark VERIFIED from LLM self-report or confidence weighting
+  - store positive AND negative evidence
+  - any finding must be traceable to experiment/data/code/evaluation
+  - knowledge conflicts must be detected, not silently overwritten
+
+Append-only JSONL; no ORM, no vector DB (consistent with M4 audit conclusion).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+KNOWLEDGE_STATES: tuple[str, ...] = (
+    "PROPOSED", "UNDER_TEST", "SUPPORTED", "REPLICATED",
+    "REFUTED", "WEAKENED", "INCONCLUSIVE", "SUPERSEDED",
+)
+
+EVIDENCE_ENTITY_KINDS: tuple[str, ...] = (
+    "ResearchQuestion", "Hypothesis", "Theory", "Experiment",
+    "ExperimentResult", "Evidence", "ScientificFinding", "ResearchMethod",
+    "FailureExperience", "Domain", "Citation", "MemoryRevision",
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+class EvidenceProvenance(BaseModel):
+    """Every Finding must carry these or it cannot be promoted past SUPPORTED."""
+    evidence_id: str
+    hypothesis_id: str = ""
+    experiment_id: str = ""
+    raw_data_hash: str = ""
+    code_commit: str = ""
+    dataset_version: str = ""
+    configuration_hash: str = ""
+    random_seeds: tuple[int, ...] = ()
+    engine_version: str = ""
+    evaluation_version: str = ""
+    metrics: dict[str, float] = Field(default_factory=dict)
+    uncertainty: dict[str, float] = Field(default_factory=dict)
+    replication_status: Literal[
+        "NOT_REPLICATED", "REPLICATED", "FAILED_REPLICATION"
+    ] = "NOT_REPLICATED"
+    counterexamples: tuple[str, ...] = ()
+    applicability_conditions: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """A provenance chain is complete only with raw data + config + eval."""
+        return bool(self.raw_data_hash and self.configuration_hash
+                    and self.evaluation_version and self.experiment_id)
+
+    @property
+    def sha256(self) -> str:
+        return _sha(self.model_dump())
+
+
+class KnowledgeItem(BaseModel):
+    item_id: str
+    entity_kind: str
+    claim: str
+    domain: str = "generic"
+    state: str = "PROPOSED"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    provenance: EvidenceProvenance | None = None
+    applicability: tuple[str, ...] = ()
+    counterevidence: tuple[str, ...] = ()
+    version: int = 1
+    parent_id: str = ""
+    origin: str = "LLM"  # LLM | EXPERIMENT | HUMAN | EVALUATOR
+    created_at: str = Field(default_factory=_now)
+    note: str = ""
+
+    @field_validator("entity_kind")
+    @classmethod
+    def _valid_kind(cls, v: str) -> str:
+        if v not in EVIDENCE_ENTITY_KINDS:
+            raise ValueError(f"unknown entity kind {v!r}")
+        return v
+
+    @field_validator("state")
+    @classmethod
+    def _valid_state(cls, v: str) -> str:
+        if v not in KNOWLEDGE_STATES:
+            raise ValueError(f"unknown knowledge state {v!r}")
+        return v
+
+
+class ResearchMemoryStore:
+    """Append-only memory. Every state transition is a new record."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._items: list[KnowledgeItem] = []
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    self._items.append(KnowledgeItem(**json.loads(line)))
+
+    def add(self, item: KnowledgeItem) -> KnowledgeItem:
+        # VERIFIED is intentionally not in KNOWLEDGE_STATES -- no such promotion.
+        if item.origin == "LLM" and item.state in ("SUPPORTED", "REPLICATED"):
+            if item.provenance is None or not item.provenance.complete:
+                raise ValueError(
+                    "LLM-origin knowledge cannot be SUPPORTED/REPLICATED without "
+                    "complete evidence provenance")
+        self._items.append(item)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
+                                sort_keys=True) + "\n")
+        return item
+
+    def latest(self, item_id: str) -> KnowledgeItem | None:
+        for item in reversed(self._items):
+            if item.item_id == item_id:
+                return item
+        return None
+
+    def all(self) -> list[KnowledgeItem]:
+        return list(self._items)
+
+    def retrieve(
+        self, *, domain: str | None = None, question: str = "",
+        theory: str = "", include_counterevidence: bool = True,
+        states: tuple[str, ...] | None = None,
+    ) -> list[KnowledgeItem]:
+        """Structured + lexical retrieval; positive and negative evidence both."""
+        terms = {w.lower() for w in (question + " " + theory).split() if len(w) > 3}
+        out = []
+        for item in self._items:
+            if domain and item.domain not in (domain, "generic"):
+                continue
+            if states and item.state not in states:
+                continue
+            text = (item.claim + " " + " ".join(item.applicability)).lower()
+            if not terms or any(t in text for t in terms):
+                out.append(item)
+        if not include_counterevidence:
+            out = [x for x in out if not x.counterevidence]
+        return out
+
+    def detect_conflicts(self) -> list[dict[str, Any]]:
+        """Two SUPPORTED items with opposing claims in one domain = conflict."""
+        conflicts = []
+        supported = [x for x in self._items if x.state in ("SUPPORTED", "REPLICATED")]
+        for i, a in enumerate(supported):
+            for b in supported[i + 1:]:
+                if a.domain != b.domain or a.item_id == b.item_id:
+                    continue
+                ta, tb = a.claim.lower(), b.claim.lower()
+                def _strip_article(s: str) -> str:
+                    for article in ("the ", "a ", "an "):
+                        if s.startswith(article):
+                            return s[len(article):]
+                    return s
+                na, nb = _strip_article(ta), _strip_article(tb)
+                # Normalize the negation target too: "not the method" -> "not method"
+                normalized_b = _strip_article(nb[4:]) if nb.startswith("not ") else nb
+                normalized_a = _strip_article(na[4:]) if na.startswith("not ") else na
+                if normalized_b == na or normalized_a == nb:
+                    conflicts.append({
+                        "a": a.item_id, "b": b.item_id,
+                        "domain": a.domain,
+                        "resolution": "WEAKENED_BOTH",
+                    })
+        return conflicts
+
+    def weaken(self, item_id: str, *, reason: str,
+               counterevidence_id: str) -> KnowledgeItem | None:
+        """Refutation creates a NEW version; history is never overwritten."""
+        cur = self.latest(item_id)
+        if cur is None:
+            return None
+        new = cur.model_copy(update={
+            "version": cur.version + 1,
+            "state": "WEAKENED",
+            "parent_id": item_id,
+            "counterevidence": cur.counterevidence + (counterevidence_id,),
+            "note": reason[:500],
+        })
+        return self.add(new)
+
+    def cross_domain_transfer_candidates(
+        self, *, from_domain: str, threshold_confidence: float = 0.6,
+    ) -> list[KnowledgeItem]:
+        """REPLICATED knowledge from another domain is eligible for transfer."""
+        return [
+            x for x in self._items
+            if x.domain not in (from_domain, "generic")
+            and x.state == "REPLICATED"
+            and x.confidence >= threshold_confidence
+            and x.applicability
+        ]
