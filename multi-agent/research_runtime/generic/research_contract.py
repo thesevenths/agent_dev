@@ -136,11 +136,18 @@ def paired_seed_verdict(baseline_pairs: list[tuple[float, float]],
     mean = sum(gains) / n
     var = sum((x - mean) ** 2 for x in gains) / max(1, n - 1)
     se = math.sqrt(var / n) if n > 1 else 0.0
-    lo, hi = mean - 1.96 * se, mean + 1.96 * se
+    # P0-G4: the normal z=1.96 understates uncertainty for small n and
+    # produced fake CONFIRMED verdicts at n=3. Use Student-t critical values.
+    from ..rsi.paired_gate import _t_critical
+    crit = _t_critical(n)
+    lo, hi = mean - crit * se, mean + crit * se
+    # n=1 has undefined variance: NEVER claim significance.
+    significant = bool(n >= 3 and lo > 0)
     return {"ok": True, "n_seeds": n, "mean_gain": round(mean, 6),
             "ci95": [round(lo, 6), round(hi, 6)],
-            "significantly_positive": lo > 0,
-            "note": "normal-approx CI; use t critical for n<30 in production"}
+            "critical": crit,
+            "significantly_positive": significant,
+            "note": "Student-t CI; n<3 cannot be significant"}
 
 
 def default_contract_file(root: str | Path) -> Path:

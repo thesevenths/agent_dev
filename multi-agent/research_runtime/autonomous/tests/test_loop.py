@@ -457,7 +457,7 @@ class TestEvidenceChainPromotion:
             "raw_data_hash": "declared_wrong_hash",  # audit hint, NOT authoritative
             "code_commit": "c1", "dataset_version": "ds1",
             "configuration_hash": "cfg1", "engine_version": "e1",
-            "evaluation_version": "ev1", "random_seeds": [1, 2],
+            "evaluation_version": "ev1", "random_seeds": [1, 2, 3],
             "uncertainty": {"mse": 0.01}, "split_hash": "split1",
             "hypothesis_id": "h1", "question_id": "q1",
         }
