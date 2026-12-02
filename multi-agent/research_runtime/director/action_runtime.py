@@ -160,11 +160,40 @@ class ActionRuntime:
             return ActionResult(decision.decision_id, decision.selected_action,
                                 "FAILED", reason=reason)
 
-        # EXECUTED requires a concrete artifact path from the handler.
+        # EXECUTED requires BOTH a persisted artifact AND substantive output.
+        # A bare artifact path (e.g. an empty StopDecision) must not be
+        # counted as a scientific result.
         artifact_ref = str(payload.get("artifact_path", "") or "")
         if not artifact_ref or not Path(artifact_ref).exists():
             decision.execution_status = "FAILED"
             reason = "handler returned EXECUTED without a persisted artifact"
+            self.director.record_execution(
+                decision.decision_id, status="FAILED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "FAILED", reason=reason)
+        writes = ACTION_REQUIREMENTS[decision.selected_action]["writes"]
+        required = {
+            "experiment_result": ("metrics", "run_id"),
+            "research_question": ("report", "question"),
+            "hypothesis": ("hypotheses", "hypothesis"),
+            "theory": ("theories", "theory", "theory_version"),
+            "counterexample": ("counterexample", "execution"),
+            "confounder_analysis": ("confounders", "control_results"),
+            "analysis": ("analysis", "summary"),
+            "experiment_plan": ("experiment_spec",),
+            "verification": ("metrics",),
+            "citation": ("citation", "citations"),
+            "theory_revision": ("theory_version",),
+            "transfer_hypothesis": ("transfer", "metrics"),
+            "harness_candidate": ("candidate_sha256",),
+        }.get(writes, ())
+        # Only enforce for scientific writes; decision records (stop, objective)
+        # are legitimate non-scientific artifacts.
+        if required and not any(payload.get(k) for k in required):
+            decision.execution_status = "FAILED"
+            reason = (
+                f"handler wrote {writes!r} artifact but none of the required "
+                f"substantive fields {required} were present -- no-op EXECUTED")
             self.director.record_execution(
                 decision.decision_id, status="FAILED", reason=reason)
             return ActionResult(decision.decision_id, decision.selected_action,

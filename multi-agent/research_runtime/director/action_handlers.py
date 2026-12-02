@@ -203,6 +203,7 @@ def handler_run_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, 
     provenance_keys = (
         "raw_data_hash", "code_commit", "dataset_version", "configuration_hash",
         "engine_version", "evaluation_version", "random_seeds", "uncertainty",
+        "split_hash", "dataset_id", "values", "created_at",
         "hypothesis_id", "question_id", "theory_id", "failures", "counterexamples",
         "applicability_conditions", "verification_record", "experiment_spec",
     )
@@ -228,18 +229,43 @@ def handler_analyze_results(ctx: HandlerContext, d: dict[str, Any]) -> dict[str,
 
 def handler_search_counterexample(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
     from ..analysis import generate_counterexample
+    from ..scientific_validation import (
+        CounterexampleCandidate, execute_counterexperiment, decide_next_action)
+    decide_action = decide_next_action
     if ctx.generate is None:
         raise ActionUnavailableError("no LLM generator for counterexample")
     claim = _require_text(d, "target_question", "SEARCH_COUNTEREXAMPLE")
-    c = generate_counterexample(
-        claim=claim, evidence=tuple(d.get("evidence_references", ()) or ()),
-        generate=ctx.generate,
-    )
+    refs = tuple(d.get("evidence_references", ()) or ())
+    c = generate_counterexample(claim=claim, evidence=refs, generate=ctx.generate)
     if c is None:
         raise ActionUnavailableError(
             "no executable counterexample produced; INVALID_EXPERIMENT")
+    # §4.1: a candidate is NOT a confirmed counterexample. It must be run
+    # against a real engine. Without one, refuse to record a scientific result.
+    engine = ctx.capabilities.get("engine")
+    if engine is None:
+        raise ActionUnavailableError(
+            "no real engine configured; counterexample candidate cannot be "
+            "executed -- refusing to store text as a scientific result")
+    known_refs = set(ctx.discovery_context.resolved_evidence_ids()) if \
+        hasattr(ctx.discovery_context, "resolved_evidence_ids") else set(refs)
+    candidate = CounterexampleCandidate(
+        candidate_id=str(c.raw_sha256 or _sha(c.to_dict()))[:16],
+        claim=claim, scenario=c.minimal_experiment,
+        predicted_observation=c.expected_observation,
+        evidence_refs=refs,
+    )
+    execution = execute_counterexperiment(
+        candidate, engine=engine, available_evidence=known_refs)
     return ctx.store("Counterexample").append({
-        **_base(d), "counterexample": c.to_dict(), "entity_kind": "Counterexample",
+        **_base(d),
+        "counterexample": c.to_dict(),
+        "candidate_state": candidate.state.value,
+        "execution": execution.to_dict(),
+        "verdict": execution.state.value,
+        "verdict_reason": execution.verdict_reason,
+        "next_action": decide_action(execution.state),
+        "entity_kind": "Counterexample",
     })
 
 
@@ -256,28 +282,31 @@ def handler_analyze_confounders(ctx: HandlerContext, d: dict[str, Any]) -> dict[
     if missing:
         raise ActionUnavailableError(
             f"{len(missing)} confounders lack executable control experiments")
-    # §4.2: a remedy is only "controlled" after a REAL engine execution.
-    # Without an engine, mark each control as NOT executed -- never claim
-    # the confounder was eliminated from an LLM-generated string.
+    # §4.2: a confounder is only "controlled" after a REAL engine execution.
+    # Without an engine, refuse the action entirely -- never record an
+    # analysis whose controls were never run as an executed scientific result.
     engine = ctx.capabilities.get("engine")
+    if engine is None:
+        raise ActionUnavailableError(
+            "no real engine configured; confounder control experiments "
+            "cannot be executed -- refusing to store untested analysis")
     control_results = []
     for item in items:
-        result: dict[str, Any] = {"executed": False, "confounder_id": item.get(
-            "confounder_id", ""), "reason": "no engine available"}
-        if engine is not None:
-            try:
-                raw = engine({"experiment_spec": item.get("remedy_experiment"),
-                              "control_for": item.get("confounder_id", "")})
-                raw = _reject_failed_engine_result(raw, "control engine")
-                result = {"executed": True,
-                          "confounder_id": item.get("confounder_id", ""),
-                          "metrics": raw.get("metrics", {}),
-                          "run_id": raw.get("run_id", "")}
-            except Exception as exc:
-                result = {"executed": False,
-                          "confounder_id": item.get("confounder_id", ""),
-                          "reason": f"control execution failed: {exc}"}
+        try:
+            raw = engine({"experiment_spec": item.get("remedy_experiment"),
+                          "control_for": item.get("confounder_id", "")})
+            raw = _reject_failed_engine_result(raw, "control engine")
+            result = {"executed": True,
+                      "confounder_id": item.get("confounder_id", ""),
+                      "metrics": raw.get("metrics", {}),
+                      "run_id": raw.get("run_id", "")}
+        except Exception as exc:
+            result = {"executed": False,
+                      "confounder_id": item.get("confounder_id", ""),
+                      "reason": f"control execution failed: {exc}"}
         control_results.append(result)
+    if not any(r["executed"] for r in control_results):
+        raise ActionUnavailableError("no confounder control experiment executed")
     return ctx.store("ConfounderAnalysis").append({
         **_base(d), "confounders": items, "control_results": control_results,
         "entity_kind": "ConfounderAnalysis",

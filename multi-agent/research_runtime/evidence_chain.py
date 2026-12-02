@@ -98,6 +98,75 @@ class EvidenceChain:
         path.write_bytes(canonical_bytes(payload))
         return str(path), _sha_bytes(path.read_bytes())
 
+    def bind_engine_execution(
+        self, *, decision_id: str, engine_output: dict[str, Any],
+        question_id: str = "", hypothesis_id: str = "", theory_id: str = "",
+    ) -> EvidenceManifest:
+        """Bind a REAL engine output into a verifiable evidence chain.
+
+        All provenance fields are taken from the engine's execution record
+        (`engine_output`), NEVER from a caller's claims. Raw data is the
+        engine's own metrics/values, persisted and hashed; the run record is
+        sealed. If required provenance is missing, raise -- no fabricated
+        hashes, no defaulted versions.
+        """
+        if not isinstance(engine_output, dict) or not engine_output.get("metrics"):
+            raise ValueError("engine output has no metrics; cannot bind chain")
+        required = ("raw_data_hash", "configuration_hash", "dataset_version",
+                    "engine_version", "evaluation_version", "code_commit",
+                    "random_seeds")
+        missing = [k for k in required if not engine_output.get(k)]
+        if missing:
+            raise ValueError(f"engine output lacks provenance: {missing}")
+        run_id = str(engine_output.get("run_id") or decision_id)
+        evidence_id = f"{decision_id}_{run_id}"
+        # Raw data is the engine's ACTUAL result, so metrics are recomputable.
+        raw_payload = {
+            "metrics": engine_output["metrics"],
+            "values": engine_output.get("values", ()),
+            "run_id": run_id,
+        }
+        raw_path, raw_hash = self.store_raw_data(evidence_id, raw_payload)
+        # The AUTHORITATIVE raw_data_hash is the hash of the bytes we just
+        # persisted from the engine's real output -- NOT any hash the caller
+        # or engine declared. A declared hash is only an audit hint.
+        declared_hash = str(engine_output.get("raw_data_hash", ""))
+        self._declared_hash_mismatches: dict[str, str] = getattr(
+            self, "_declared_hash_mismatches", {})
+        if declared_hash and declared_hash != raw_hash:
+            self._declared_hash_mismatches[evidence_id] = declared_hash
+        self.record_run({
+            "run_id": run_id,
+            "dataset_version": engine_output["dataset_version"],
+            "split_hash": engine_output.get("split_hash", ""),
+            "configuration_hash": engine_output["configuration_hash"],
+            "code_commit": engine_output["code_commit"],
+            "engine_version": engine_output["engine_version"],
+            "evaluation_version": engine_output["evaluation_version"],
+            "random_seeds": tuple(engine_output["random_seeds"]),
+        })
+        manifest = EvidenceManifest(
+            evidence_id=evidence_id, decision_id=decision_id,
+            question_id=question_id, hypothesis_id=hypothesis_id,
+            theory_id=theory_id,
+            experiment_id=run_id, run_id=run_id,
+            raw_data_path=raw_path, raw_data_hash=raw_hash,
+            dataset_id=str(engine_output.get("dataset_id", "")),
+            dataset_version=str(engine_output["dataset_version"]),
+            split_hash=str(engine_output.get("split_hash", "")),
+            configuration_hash=str(engine_output["configuration_hash"]),
+            code_commit=str(engine_output["code_commit"]),
+            engine_version=str(engine_output["engine_version"]),
+            evaluation_version=str(engine_output["evaluation_version"]),
+            random_seeds=tuple(engine_output["random_seeds"]),
+            metrics={k: float(v) for k, v in engine_output["metrics"].items()
+                     if isinstance(v, (int, float))},
+            verification_record=engine_output.get("verification_record", {}) or {},
+            created_at=str(engine_output.get("created_at", "")),
+        )
+        self.persist_manifest(manifest)
+        return manifest
+
     def record_run(self, run_record: dict[str, Any]) -> None:
         """Persist an engine execution record (immutable)."""
         rid = str(run_record.get("run_id", ""))

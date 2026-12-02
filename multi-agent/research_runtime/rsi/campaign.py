@@ -650,6 +650,16 @@ def run_recursive_harness_rsi_campaign(
         result.verdicts["STRATEGY_CHANGED"] = "PASS"
 
     result.verdicts["SCIENTIFIC_FINDING"] = "INCONCLUSIVE"
+    # §3.1 / directive-1: a harness-only evaluator does NOT measure ARR's
+    # research capability. Without a real arr_runner, capability verdicts
+    # must stay INCONCLUSIVE -- no harness score laundering.
+    result.verdicts["EVALUATION_BASIS"] = (
+        "arr_research_run" if arr_runner is not None else "harness_only")
+    if arr_runner is None:
+        for claim in ("RECURSIVE_IMPROVER_IMPROVEMENT", "RECURSIVE_VS_HARNESS_CAUSAL",
+                      "SCIENTIFIC_JUDGMENT_VALIDATED", "RESEARCH_MEMORY_VALIDATED"):
+            result.verdicts[claim] = "INCONCLUSIVE"
+        result.verdicts["CAPABILITY_EVALUATION"] = "BLOCKED"
     # Ledger entries are appended by HiddenScorer at each terminal scoring.
     hidden.cleanup()
 

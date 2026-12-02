@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from research_runtime.autonomous import (
     LegacyMemoryReader,
     resolve_evidence_references,
@@ -105,6 +107,10 @@ class TestRealExecutionAndMemory:
         r = run_autonomous_research(
             "counterexample test", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
+            options={"capabilities": {"engine": lambda d: {
+                "status": "COMPLETED", "run_id": "ce1", "baseline": 0.9,
+                "primary_metric": "mse", "metric_direction": "lower",
+                "metrics": {"mse": 0.95}}}},
         )
         assert r.stopped_by_llm
         assert r.state.counterexamples
@@ -394,3 +400,92 @@ class TestFullStateRecovery:
         assert r2.state.current_question == r1.state.current_question
         assert r2.state.decision_history[:len(r1.state.decision_history)] == \
                r1.state.decision_history
+
+
+class TestCounterexampleRealExecution:
+    def _ctx(self, tmp_path, engine=None):
+        from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
+        from research_runtime.director import HandlerContext
+        from research_runtime.director.action_handlers import ArtifactStore
+        ev = tmp_path / "evidence"; ev.mkdir(exist_ok=True)
+        rec = seal_with_hash({"decision_id": "prior", "writes": "analysis",
+                              "result": {"analysis": {"summary": "s"}}})
+        (ev / "prior.json").write_bytes(canonical_bytes(rec))
+        caps = {}
+        if engine:
+            caps["engine"] = engine
+        caps["literature"] = lambda d: {"citations": [{"id": "ref1"}]}
+        from research_runtime.discovery_engine import DiscoveryContext
+        return HandlerContext(
+            artifacts_dir=tmp_path / "artifacts",
+            capabilities=caps,
+            generate=lambda p: json.dumps({
+                "scenario": "fixed epoch", "minimal_experiment": "run control",
+                "falsification_condition": "no gain", "expected_observation": "mse",
+                "decision_impact": "REVISE_THEORY", "evidence_refs": ["prior"]}),
+            discovery_context=DiscoveryContext(literature=caps["literature"]),
+        )
+
+    def test_no_engine_refuses_to_store_counterexample(self, tmp_path):
+        from research_runtime.director.action_handlers import (
+            handler_search_counterexample, ActionUnavailableError)
+        d = {"decision_id": "ce1", "target_question": "claim X",
+             "selected_action": "SEARCH_COUNTEREXAMPLE",
+             "evidence_references": ["prior"]}
+        with pytest.raises(ActionUnavailableError, match="no real engine"):
+            handler_search_counterexample(self._ctx(tmp_path), d)
+
+    def test_engine_execution_produces_verdict(self, tmp_path):
+        from research_runtime.director.action_handlers import handler_search_counterexample
+        def engine(spec):
+            return {"status": "COMPLETED", "run_id": "ce_run", "baseline": 0.9,
+                    "primary_metric": "mse", "metric_direction": "lower",
+                    "metrics": {"mse": 0.95}}
+        d = {"decision_id": "ce2", "target_question": "claim X",
+             "selected_action": "SEARCH_COUNTEREXAMPLE",
+             "evidence_references": ["prior"]}
+        out = handler_search_counterexample(self._ctx(tmp_path, engine), d)
+        assert out["verdict"] == "CONFIRMED"
+        assert out["execution"]["evidence_id"] == "ce_run"
+        assert out["next_action"] == "REVISE_THEORY"
+
+
+class TestEvidenceChainPromotion:
+    def test_real_experiment_can_promote_supported(self, tmp_path):
+        """A real engine run with complete provenance must reach SUPPORTED
+        through EvidenceValidator -- not stay UNDER_TEST forever."""
+        from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
+        eng = {
+            "run_id": "real_run", "metrics": {"mse": 0.1},
+            "raw_data_hash": "declared_wrong_hash",  # audit hint, NOT authoritative
+            "code_commit": "c1", "dataset_version": "ds1",
+            "configuration_hash": "cfg1", "engine_version": "e1",
+            "evaluation_version": "ev1", "random_seeds": [1, 2],
+            "uncertainty": {"mse": 0.01}, "split_hash": "split1",
+            "hypothesis_id": "h1", "question_id": "q1",
+        }
+        def engine(d): return eng
+        ev_dir = tmp_path / "evidence"; ev_dir.mkdir(parents=True, exist_ok=True)
+        rec = seal_with_hash({"decision_id": "prior", "writes": "analysis",
+                              "result": {"analysis": {"summary": "s"}}})
+        (ev_dir / "prior.json").write_bytes(canonical_bytes(rec))
+        gen = MockGenerate([
+            act("RUN_EXPERIMENT", target_question="run",
+                evidence_references=["prior"]),
+            act("STOP_RESEARCH"),
+        ])
+        run_autonomous_research(
+            "promotion", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"capabilities": {"engine": engine},
+                     "objective_id": "prom_obj", "handler_overrides": {}},
+        )
+        from research_runtime.memory import ResearchMemoryStore
+        store = ResearchMemoryStore(tmp_path / "research_memory.jsonl")
+        states = [x.state for x in store.all()
+                  if x.entity_kind == "ExperimentResult"]
+        assert "SUPPORTED" in states, states
+        supported = [x for x in store.all() if x.state == "SUPPORTED"][0]
+        assert supported.validator_evidence_sha
+        assert supported.provenance.raw_data_hash.startswith(("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"))
+        assert len(supported.provenance.raw_data_hash) == 64  # real sha256, not "declared_wrong_hash"

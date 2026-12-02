@@ -62,6 +62,7 @@ class CapabilityVerdict:
     evidence_refs: tuple[str, ...] = ()
     reason: str = ""
     independent_review: bool = False
+    verification: dict[str, Any] = field(default_factory=dict)
     evaluated_at: str = field(default_factory=_now)
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,6 +70,7 @@ class CapabilityVerdict:
             "claim": self.claim, "verdict": self.verdict,
             "evidence_refs": list(self.evidence_refs), "reason": self.reason,
             "independent_review": self.independent_review,
+            "verification": dict(self.verification),
             "evaluated_at": self.evaluated_at,
         }
 
@@ -80,19 +82,65 @@ def evaluate_capability(
     evidence_refs: tuple[str, ...] = (),
     reason: str = "",
     independent_review: bool = False,
+    evidence_verifier: Any | None = None,
+    review_verifier: Any | None = None,
 ) -> CapabilityVerdict:
+    """Evaluate a capability claim with REAL verification.
+
+    §5.5: `independent_review=True` and non-empty evidence_refs are only
+    CLAIMS, never credentials. A scientific PASS requires:
+      - every evidence ref verified by an injected `evidence_verifier`
+        (exists, belongs to this capability, not PROPOSED, has raw data,
+        metrics recomputable);
+      - an injected `review_verifier` that validates an INDEPENDENT review
+        artifact (identity, version, code hash, independent run) -- not a
+        boolean.
+    Without verifiers, scientific PASS is DOWNGRADED to INCONCLUSIVE
+    (never a fabricated PASS, never an exception-based bypass).
+    """
     if claim not in CAPABILITY_CLAIMS:
         raise ValueError(f"unknown capability claim {claim!r}")
-    # A PASS on any scientific capability requires BOTH real evidence and
-    # independent review. Engineering claims may pass with test evidence only.
     scientific = claim not in ("ENGINEERING_COMPLETE", "RESEARCH_WORKFLOW_OPERATIONAL")
+    verification: dict[str, Any] = {}
     if verdict == "PASS" and scientific:
-        if not evidence_refs or not independent_review:
-            raise ValueError(
-                f"{claim}: PASS requires evidence_refs AND independent review")
+        if evidence_verifier is None or review_verifier is None:
+            return CapabilityVerdict(
+                claim=claim, verdict="INCONCLUSIVE", evidence_refs=evidence_refs,
+                reason=("scientific PASS requires evidence_verifier + "
+                        "review_verifier; booleans are not evidence"),
+                independent_review=independent_review,
+                verification={"downgraded": True})
+        failures: list[str] = []
+        checked: list[dict[str, Any]] = []
+        for ref in evidence_refs:
+            try:
+                ok, detail = evidence_verifier(ref, claim)
+            except Exception as exc:
+                ok, detail = False, f"verifier error: {exc}"
+            if not ok:
+                failures.append(f"{ref}: {detail}")
+            checked.append({"ref": ref, "ok": bool(ok), "detail": str(detail)})
+        try:
+            rev_ok, rev_detail = review_verifier(claim, evidence_refs)
+        except Exception as exc:
+            rev_ok, rev_detail = False, f"review verifier error: {exc}"
+        verification = {
+            "evidence": checked,
+            "review": {"ok": bool(rev_ok), "detail": str(rev_detail)},
+        }
+        if not evidence_refs:
+            failures.append("no evidence refs")
+        if not rev_ok:
+            failures.append(f"independent review: {rev_detail}")
+        if failures:
+            return CapabilityVerdict(
+                claim=claim, verdict="INCONCLUSIVE", evidence_refs=evidence_refs,
+                reason="; ".join(failures), independent_review=independent_review,
+                verification=verification)
     return CapabilityVerdict(
         claim=claim, verdict=verdict, evidence_refs=evidence_refs,
-        reason=reason, independent_review=independent_review)
+        reason=reason, independent_review=independent_review,
+        verification=verification)
 
 
 def build_capability_report(

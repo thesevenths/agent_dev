@@ -409,3 +409,13 @@ class TestConfounderCapabilityLink:
             def to_dict(self): return {}
         scores = evaluate_arr_run(result=R())
         assert scores.scores["confounder_control"] == 0.5
+
+
+class TestNoHarnessLaundering:
+    def test_harness_only_never_claims_capability_pass(self, tmp_path):
+        """Without a real ARR runner, capability verdicts stay INCONCLUSIVE."""
+        r = _run(tmp_path)
+        assert r.verdicts["EVALUATION_BASIS"] == "harness_only"
+        assert r.verdicts["CAPABILITY_EVALUATION"] == "BLOCKED"
+        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
+        assert r.verdicts["RECURSIVE_VS_HARNESS_CAUSAL"] == "INCONCLUSIVE"

@@ -100,10 +100,18 @@ class ResearchState:
             scenario = (ce.get("scenario", "") if isinstance(ce, dict) else str(ce))
             if scenario:
                 self.counterexamples.append(str(scenario))
+                # Only REAL executed verdicts drive theory decisions.
+                verdict = str(p.get("verdict", "INCONCLUSIVE"))
                 self.analysis_results.append({
                     "kind": "counterexample", "decision_id": decision.decision_id,
                     "content": ce if isinstance(ce, dict) else {"scenario": scenario},
+                    "state": verdict,
+                    "execution": p.get("execution", {}),
+                    "next_action": p.get("next_action", "RETEST"),
                 })
+                if verdict == "CONFIRMED":
+                    self.theory_changes.append(
+                        f"COUNTEREXAMPLE_CONFIRMED -> {p.get('next_action')}")
         elif writes == "confounder_analysis":
             items = p.get("confounders", ()) or ()
             for item in items:
@@ -361,6 +369,13 @@ def run_autonomous_research(
     # Default to REAL discovery handlers; explicit override can disable.
     handler_overrides = options.get("handler_overrides", DISCOVERY_HANDLERS)
     evidence_dir = root / "evidence"
+    # §5: real evidence chain bound to engine execution records. Used as the
+    # EvidenceValidator's artifact verifier so promotions require real data.
+    from ..evidence_chain import EvidenceChain
+    evidence_chain = EvidenceChain(
+        root / "evidence_chain",
+        frozen_contract_sha=str(options.get("evaluation_contract_sha", "")),
+    )
     budget_ledger_path = root / "budget_ledger.jsonl"
     restored_turns = 0
     if budget_ledger_path.exists() and options.get("resume_budget", True):
@@ -417,10 +432,9 @@ def run_autonomous_research(
             f"{' COUNTER:' + ';'.join(i.counterevidence)[:120] if i.counterevidence else ''}"
             for i, _ in retrieved
         )
-        legacy_items = legacy.retrieve(
-            objective_id=spec.objective_id, questions=[state.current_question])
-        memory_excerpts += tuple(
-            str(x.get("action", ""))[:120] for x in legacy_items[:3])
+        # §9/统一记忆: ONLY ResearchMemoryStore feeds the Director. The
+        # legacy action-log reader is kept for backward-compatible file
+        # reading but must NEVER inject unverified text into decisions.
 
         evidence_files = sorted(evidence_dir.glob("*.json"))
         evidence_excerpts = tuple(p.stem for p in evidence_files[-5:])
@@ -540,9 +554,44 @@ def run_autonomous_research(
                 )
                 if fact.is_complete():
                     try:
-                        EvidenceMemory(memory).record_experiment(fact)
-                    except ValueError:
-                        pass  # incomplete facts are not silently promoted
+                        # Bind the REAL engine output into a verifiable chain.
+                        # Provenance comes from the execution record, not the
+                        # caller. The chain's verifier is the ONLY way a
+                        # knowledge state may be promoted to SUPPORTED.
+                        manifest = evidence_chain.bind_engine_execution(
+                            decision_id=decision.decision_id,
+                            engine_output=p,
+                            question_id=str(p.get("question_id", "")),
+                            hypothesis_id=str(p.get("hypothesis_id", "")),
+                            theory_id=str(p.get("theory_id", "")),
+                        )
+                        from ..memory import EvidenceValidator
+                        # Point the fact at the real manifest so the verifier
+                        # can locate and re-check its artifacts.
+                        fact = fact.model_copy(update={
+                            "evidence_sha256": manifest.evidence_id,
+                            # Authoritative hash = hash of persisted raw data,
+                            # not the caller's declared value.
+                            "raw_data_hash": manifest.raw_data_hash})
+                        ev_mem = EvidenceMemory(
+                            memory, EvidenceValidator(evidence_chain.verifier()))
+                        stored = ev_mem.record_experiment(fact)
+                        # Promotion is attempted, never assumed: the verifier
+                        # re-checks raw data, hashes, run record, metrics.
+                        try:
+                            ev_mem.promote(
+                                item_id=stored.item_id, fact=fact,
+                                target_state="SUPPORTED")
+                        except ValueError:
+                            pass  # verification failed -> stays UNDER_TEST
+                    except (ValueError, OSError):
+                        # chain binding failed -> no trustworthy evidence
+                        memory.add(KnowledgeItem(
+                            item_id=f"{decision.decision_id}_failure",
+                            entity_kind="FailureExperience",
+                            claim="experiment provenance could not be bound to a real chain",
+                            origin="EXPERIMENT", state="INCONCLUSIVE",
+                            note=str(p)[:500]))
                 else:
                     # Incomplete provenance is recorded as a FailureExperience
                     # rather than pretending to be an experiment fact.
