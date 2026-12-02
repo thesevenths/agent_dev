@@ -323,25 +323,64 @@ def handler_analyze_confounders(ctx: HandlerContext, d: dict[str, Any]) -> dict[
 
 
 def handler_revise_theory(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
-    from ..analysis import TheoryRegistry, generate_counterexample, revise_theory
+    from ..analysis import TheoryRegistry, revise_theory
     if ctx.generate is None:
         raise ActionUnavailableError("no LLM generator for theory revision")
     reg = TheoryRegistry(ctx.theory_registry_path)
     claim = _require_text(d, "target_question", "REVISE_THEORY")
-    c = generate_counterexample(
-        claim=claim, evidence=tuple(d.get("evidence_references", ()) or ()),
-        generate=ctx.generate,
+    # P0-J: NEVER generate a text counterexample on demand. Only a REAL,
+    # previously executed + CONFIRMED counterexample may drive a theory change.
+    confirmed = _find_confirmed_counterexample(ctx, claim)
+    if confirmed is None:
+        # No executed counterexample -> only a PROPOSED revision, no state change.
+        return ctx.store("TheoryRevision").append({
+            **_base(d),
+            "theory_version": {"status": "PROPOSED", "claim": claim},
+            "status": "PROPOSED",
+            "reason": "no real confirmed counterexample; proposal only, theory unchanged",
+            "entity_kind": "TheoryRevision",
+        })
+    from ..analysis.scientific_analysis import Counterexample
+    ce = confirmed.get("counterexample", confirmed)
+    ce_obj = Counterexample(
+        claim=str(ce.get("claim", claim)),
+        scenario=str(ce.get("scenario", "")),
+        minimal_experiment=str(ce.get("minimal_experiment", "")),
+        falsification_condition=str(ce.get("falsification_condition", "")),
+        expected_observation=str(ce.get("expected_observation", "")),
+        evidence_refs=tuple(ce.get("evidence_refs", ()) or ()),
+        decision_impact=str(ce.get("decision_impact", "REVISE_THEORY")),
     )
-    if c is None:
-        raise ActionUnavailableError(
-            "theory revision requires a real counterexample; none produced")
-    v = revise_theory(registry=reg, counterexample=c, generate=ctx.generate)
+    v = revise_theory(registry=reg, counterexample=ce_obj, generate=ctx.generate)
     if v is None:
         raise ActionUnavailableError("LLM produced no valid theory revision")
     return ctx.store("TheoryRevision").append({
         **_base(d), "theory_version": v.to_dict(),
+        "status": "REVISED",
+        "counterexample_ref": confirmed.get("candidate_id", ""),
         "entity_kind": "TheoryRevision",
     })
+
+
+def _find_confirmed_counterexample(
+        ctx: HandlerContext, claim: str) -> dict[str, Any] | None:
+    """Find a previously executed, CONFIRMED counterexample artifact."""
+    store = ctx.store("Counterexample")
+    if not store.path.is_file():
+        return None
+    for line in store.path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if str(row.get("verdict", "")).upper() == "CONFIRMED" and \
+                (not claim or str(row.get("counterexample", {}).get("claim", "")) == claim
+                 or str(row.get("target_question", "")) == claim):
+            return row.get("counterexample", {}) | {
+                "candidate_id": row.get("counterexample", {}).get("raw_sha256", "")}
+    return None
 
 
 def handler_discover_new_theory(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
@@ -365,11 +404,23 @@ def handler_verify_finding(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, 
     out = _reject_failed_engine_result(fn(d), "verification engine")
     if "metrics" not in out:
         raise ActionUnavailableError("verification engine returned no metrics")
-    if not out.get("independent", False):
+    # P0-K1: boolean `independent` is NOT a credential. Require a real
+    # independent execution record: distinct run id, evaluator identity and
+    # a bound result hash. No second run -> INCONCLUSIVE, never REPLICATED.
+    vr = out.get("verification_record", {}) or {}
+    vr = vr if isinstance(vr, dict) else {}
+    required = ("verification_run_id", "source_run_id", "evaluator_id", "result_hash")
+    if not all(vr.get(k) for k in required):
         raise ActionUnavailableError(
-            "verification must use an independent evaluator; not recording")
+            "verification requires verification_record with "
+            f"{required}; boolean independent is not evidence")
+    if str(vr["verification_run_id"]) == str(vr["source_run_id"]):
+        raise ActionUnavailableError(
+            "independent verification run must differ from source run")
     return ctx.store("Verification").append({
-        **_base(d), "metrics": out["metrics"], "independent": True,
+        **_base(d), "metrics": out["metrics"],
+        "verification_record": vr,
+        "independent": True,  # derived from verified record, not claimed bool
         "entity_kind": "Verification",
     })
 
@@ -417,8 +468,25 @@ def handler_improve_research_method(ctx: HandlerContext, d: dict[str, Any]) -> d
     if not isinstance(out, dict) or not out.get("candidate_sha256"):
         raise ActionUnavailableError(
             "harness improver returned no versioned candidate")
+    # P0-K2: a SHA alone is not a real strategy change. Require an explicit
+    # executable strategy diff whose from/to differ in CONTENT.
+    diff = out.get("strategy_diff")
+    if not isinstance(diff, dict) or not diff.get("kind"):
+        raise ActionUnavailableError(
+            "strategy improvement requires an explicit strategy_diff; "
+            "candidate_sha256 alone is not a real change")
+    if diff.get("kind") == "NO_CHANGE" or diff.get("from_sha") == diff.get("to_sha"):
+        return ctx.store("HarnessCandidate").append({
+            **_base(d), "candidate_sha256": out["candidate_sha256"],
+            "strategy_diff": diff, "status": "NO_CHANGE",
+            "entity_kind": "HarnessCandidate",
+        })
+    if not diff.get("executable_policy") and not diff.get("changed_fields"):
+        raise ActionUnavailableError(
+            "strategy_diff must carry executable_policy or changed_fields")
     return ctx.store("HarnessCandidate").append({
         **_base(d), "candidate_sha256": out["candidate_sha256"],
+        "strategy_diff": diff, "status": "STRATEGY_CHANGED",
         "entity_kind": "HarnessCandidate",
     })
 

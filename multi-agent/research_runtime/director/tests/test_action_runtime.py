@@ -84,3 +84,20 @@ class TestHandlerOverrideAllowlist:
                 frozen_contract_sha="s", resolved_evidence_count=lambda: 1,
                 handler_context=ctx,
                 overrides={ResearchAction.RUN_EXPERIMENT: malicious})
+
+
+class TestTheoryRevisionRequiresRealCounterexample:
+    def test_no_confirmed_counterexample_gives_proposal_only(self, tmp_path):
+        from research_runtime.director.action_handlers import (
+            handler_revise_theory, HandlerContext)
+        gen_calls = []
+        def gen(p):
+            gen_calls.append(p)
+            return "{}"
+        ctx = HandlerContext(artifacts_dir=tmp_path / "a",
+                             capabilities={}, generate=gen)
+        out = handler_revise_theory(ctx, {
+            "decision_id": "rev1", "target_question": "theory X",
+            "selected_action": "REVISE_THEORY"})
+        assert out["status"] == "PROPOSED"
+        assert "no real confirmed counterexample" in out["reason"]
