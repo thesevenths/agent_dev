@@ -94,6 +94,18 @@ class ActionRuntime:
                 f"no real handler for actions: {missing}; no-op success is forbidden")
 
     def execute(self, decision: ResearchDecision) -> ActionResult:
+        # 0. A decision already marked REJECTED by the parser (invalid JSON /
+        # protocol failure) must NEVER be executed. Previously the fallback
+        # STOP_RESEARCH satisfied all gates and was silently promoted to
+        # EXECUTED, terminating research on garbage LLM output.
+        if decision.execution_status == "REJECTED":
+            reason = (decision.runtime_rejection_reason
+                      or "decision was rejected before execution")
+            self.director.record_execution(
+                decision.decision_id, status="REJECTED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "REJECTED", reason=reason)
+
         # 1. Protocol/policy gate.
         protocol_capabilities = frozenset(
             spec.get("requires_capability", "") for spec in ACTION_REQUIREMENTS.values()
@@ -106,6 +118,8 @@ class ActionRuntime:
                 available_capabilities=protocol_capabilities,
                 resolved_evidence_count=self._evidence_count(),
                 frozen_contract_sha=self._contract_sha,
+                contract_sha_claim=decision.proposed_changes.get(
+                    "contract_sha_claim"),
             )
         except Exception as exc:
             decision.execution_status = "REJECTED"
@@ -163,6 +177,14 @@ class ActionRuntime:
         from ..evidence_hash import seal_with_hash, canonical_bytes
         sealed = seal_with_hash(record)
         artifact = self.evidence_dir / f"{decision.decision_id}.json"
+        if artifact.exists():
+            # Append-only: never overwrite a previously sealed evidence file.
+            decision.execution_status = "FAILED"
+            reason = f"evidence id {decision.decision_id!r} already exists"
+            self.director.record_execution(
+                decision.decision_id, status="FAILED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "FAILED", reason=reason)
         artifact.write_bytes(canonical_bytes(sealed))
         record = sealed
         decision.execution_status = "EXECUTED"

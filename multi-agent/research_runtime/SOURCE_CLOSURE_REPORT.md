@@ -118,6 +118,31 @@ independent_evaluator（入口核验 contract SHA）
   `%` 复制成 3 个"独立"样本。改为 (task, seed) 笛卡尔积真配对 +
   `distinct_seeds >= min_seeds` 硬门槛。
 
+## 6.2 第三轮独立审查发现的 8 个问题及修复
+
+第二轮后又做了一次独立审查，新发现 8 个问题，已全部修复并加回归测试
+（现 144 passed）：
+
+| # | 严重性 | 问题 | 修复 |
+|---|---|---|---|
+| 1 | P0 | `parse_decision` 对非法输出生成 REJECTED 的 STOP_RESEARCH，但 `ActionRuntime` 不检查 `execution_status`，把它当合法决策执行并终止研究 | `execute()` 入口直接返回 REJECTED，不执行 |
+| 2 | P1 | 断点恢复只恢复预算不恢复 turn → decision_id 从 dec_0000 重来 → 覆盖已封签证据 | 从 ledger 恢复 `turns`；证据文件已存在则 FAILED 不覆盖 |
+| 3 | P1 | 默认配置下有效 child 版本最多 1 个，verdict 要求 ≥2 → RECURSIVE PASS 结构性不可达 | 每代递进添加未用规则；测试用理想增益证明 PASS 可达 |
+| 4 | P2 | decide() 耗尽 wall-clock 后当前行动仍执行 | decide 后用剩余时间预判，超支 REJECTED |
+| 5 | P2 | 纯 ResearchQuestion 封签工件也算 evidence，架空 min_evidence 语义 | `resolve_evidence_references` 要求实验/验证/分析类 writes + 非空 result |
+| 6 | P3 | `assert_frozen_contract` 调用点仍恒真 | 支持外部 evaluator 传 `contract_sha_claim` 核验 |
+| 7 | P3 | `ImproverVersion.propose` 把 no-op 记 EXECUTED | 无规则应用记 NO_CHANGE |
+| 8 | P3 | `contract_sha_claim` 是死代码（`contract_sha_claim` 被误列为禁用键，且 runtime 不传） | 从禁用键移除（它是声明不是修改）；runtime 传入并验证 |
+
+**三轮审查累计**：第一轮 8 bug、第二轮 8 bug、第三轮 8 bug，均已修复。
+每轮都是"测试全绿但逻辑错"——说明测试通过不等于无 bug。
+
+**验证边界（诚实）**：
+- 可复现的逻辑 bug 已清零（第三轮 8 个均有回归测试）。
+- 但**不能保证"没有任何 bug"**：真实 LLM / SciNet++ E2E 因环境阻塞未运行，
+  某些路径（真实引擎返回格式、真实 LLM 输出分布）未经实测。
+- 这是工程闭环的确定性，不是科学能力的确定性。
+
 ## 7. 能力判定
 
 | 能力 | 判定 |

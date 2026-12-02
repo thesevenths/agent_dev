@@ -289,3 +289,32 @@ class TestFalsePositiveChannelsClosed:
         rsi = [p for p in r.strategy_promotions if p["arm"] == "RECURSIVE_RSI"]
         assert all(p["decision"] == "NO_CHANGE" for p in rsi)
         assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
+
+
+class TestThirdRoundRSIRegressions:
+    def test_recursive_pass_reachable_with_ideal_gains(self, tmp_path):
+        # With genuinely large gains on every seed and every generation,
+        # recursive PASS must be reachable (default spec has enough rules).
+        def ideal(tasks, harness, seed):
+            base = harness.get("score", 0.5)
+            for k in ("experience_context_n", "failure_focus_n",
+                      "regularisation_step"):
+                if harness.get(k):
+                    base += 0.3
+            if harness.get("scope") == "narrowed":
+                base += 0.3
+            return base + 0.01 * seed
+
+        r = _run(tmp_path, evaluator=ideal)
+        distinct = {
+            p["to_version"] for p in r.strategy_promotions
+            if p["arm"] == "RECURSIVE_RSI" and p["decision"] == "PROMOTED"
+        }
+        assert len(distinct) >= 2, "RECURSIVE PASS structurally unreachable"
+        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "PASS"
+
+    def test_noop_strategy_execution_is_not_executed(self):
+        from research_runtime.rsi import ImproverSpec, ImproverVersion
+        v = ImproverVersion(spec=ImproverSpec())  # no rules
+        v.propose({"score": 0.5}, [], "D", generation=0, seed=1)
+        assert v.executions[0].status == "NO_CHANGE"

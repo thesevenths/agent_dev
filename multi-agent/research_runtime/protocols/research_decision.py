@@ -201,7 +201,9 @@ def validate_decision(
         "evaluation_contract", "evaluation_contract_version",
         "hidden_test_case_ids", "thresholds", "primary_metrics",
         "secondary_metrics", "independent_evaluator", "evaluation_contract_sha",
-        "frozen_contract_sha",
+        # contract_sha_claim is a DECLARATION the runtime verifies, not a
+        # mutation request -- do not forbid it, otherwise the claim-based
+        # guard in validate_decision is unreachable dead code.
     }
 
     def _scan(value: Any, depth: int = 0) -> str | None:

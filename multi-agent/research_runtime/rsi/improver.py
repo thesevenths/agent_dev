@@ -272,9 +272,14 @@ class ImproverVersion:
             content=proposed,
         )
         self.artifacts.append(artifact)
+        # An empty strategy (or one that applies no rules) changed nothing.
+        # Don't record a no-op as a real execution.
+        applied = tuple(proposed.get("_applied_rules", ()))
+        status = "EXECUTED" if applied else "NO_CHANGE"
         self.executions.append(StrategyExecution(
             version_sha256=self.sha256, generation=generation, seed=seed,
-            status="EXECUTED", artifact_id=artifact.artifact_id))
+            status=status, artifact_id=artifact.artifact_id,
+            reason="" if applied else "no strategy rule applied"))
         return artifact
 
     def record_evaluation(self, evaluation: StrategyEvaluation) -> None:

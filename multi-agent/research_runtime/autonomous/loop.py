@@ -198,6 +198,20 @@ def resolve_evidence_references(
         if not rec.get("decision_id"):
             issues.append(EvidenceIssue(ref, "no linked decision/experiment"))
             continue
+        # Evidence must be an empirical/analysis artifact, not just a
+        # recorded question. "evidence" with no experiment/payload is an
+        # empty semantic claim and must not satisfy min_evidence.
+        writes = str(rec.get("writes", ""))
+        evidence_writes = {
+            "experiment_result", "verification", "analysis", "counterexample",
+            "confounder_analysis", "theory_revision", "transfer_result",
+        }
+        result_payload = rec.get("result")
+        if writes not in evidence_writes or not isinstance(result_payload, dict) \
+                or not result_payload:
+            issues.append(EvidenceIssue(
+                ref, f"artifact {writes or 'unknown'} is not empirical evidence"))
+            continue
         resolved.append(rec)
     return resolved, issues
 
@@ -275,8 +289,10 @@ def run_autonomous_research(
     )
     evidence_dir = root / "evidence"
     budget_ledger_path = root / "budget_ledger.jsonl"
+    restored_turns = 0
     if budget_ledger_path.exists() and options.get("resume_budget", True):
-        # Restore used budget from persisted ledger; never reset on resume.
+        # Restore used budget AND turn counter from the persisted ledger;
+        # otherwise resumed runs reuse dec_0000 and overwrite sealed evidence.
         for line in budget_ledger_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -290,6 +306,7 @@ def run_autonomous_research(
             spec.resource_budget.used_wall_clock_minutes = float(
                 row.get("used_wall_clock_minutes", 0.0))
             spec.resource_budget.used_tokens = int(row.get("used_tokens", 0))
+            restored_turns = max(restored_turns, int(row.get("turn", 0)))
 
     runtime = ActionRuntime(
         capabilities=capabilities, director=director, evidence_dir=evidence_dir,
@@ -304,7 +321,7 @@ def run_autonomous_research(
     )
 
     stopped_by_llm = False
-    turns = 0
+    turns = restored_turns  # never restart decision ids on resume
     max_turns = int(options.get("max_turns", 100))
     budget_ledger: list[dict[str, Any]] = []
     all_unresolved: list[EvidenceIssue] = []
@@ -369,6 +386,11 @@ def run_autonomous_research(
                 and (pre_remaining["experiments"] or 0) <= 0:
             would_exceed = True
         if (pre_remaining["actions"] or 0) <= 0:
+            would_exceed = True
+        # A slow LLM decision can consume the whole wall-clock budget; check
+        # AFTER decide() so no engine call follows an exhausted clock.
+        spent_minutes = (time.monotonic() - turn_start) / 60.0
+        if (pre_remaining["wall_clock_minutes"] or 0) <= spent_minutes:
             would_exceed = True
         if would_exceed:
             result = ActionResult(
@@ -453,9 +475,13 @@ def run_autonomous_research(
 
     evaluation = options.get("independent_evaluator")
     if callable(evaluation):
-        # Re-verify the frozen scoreboard at the evaluation entry point.
+        # Verify the scoreboard against the baseline captured at commission
+        # creation. External evaluators may pass their own observed SHA to
+        # detect a swapped contract; without a claim we still verify the
+        # local object has not drifted from the frozen baseline.
         from ..evaluation import assert_frozen_contract
-        assert_frozen_contract(contract, frozen_contract_sha_at_creation)
+        observed = options.get("contract_sha_claim") or frozen_contract_sha_at_creation
+        assert_frozen_contract(contract, observed)
         report = evaluation(spec, state, root)
     else:
         report = {

@@ -34,7 +34,8 @@ class TestAutonomousResearchIntegration:
         ev_dir = tmp_path / "run" / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
         rec = seal_with_hash(
-            {"decision_id": "prior", "result": {"claim": "capacity helps"}})
+            {"decision_id": "prior", "writes": "experiment_result",
+             "result": {"metrics": {"mse": 0.1}}})
         (ev_dir / "ev_prior.json").write_bytes(canonical_bytes(rec))
 
         gen = MockGenerate([

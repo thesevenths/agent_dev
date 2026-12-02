@@ -84,7 +84,8 @@ class TestRealExecutionAndMemory:
         # requires evidence; file count alone is not resolution).
         ev = tmp_path / "evidence" / "ev_prior.json"
         ev.parent.mkdir(parents=True, exist_ok=True)
-        rec = {"decision_id": "prior", "result": {"hypothesis": "theory X"}}
+        rec = {"decision_id": "prior", "writes": "experiment_result",
+               "result": {"metrics": {"mse": 0.1}}}
         from research_runtime.evidence_hash import seal_with_hash
         rec = seal_with_hash(rec)
         ev.write_text(json.dumps(rec), encoding="utf-8")
@@ -149,7 +150,8 @@ class TestEvidenceResolution:
         assert "hash mismatch" in issues[0].reason
 
     def test_valid_evidence_resolved(self, tmp_path):
-        rec = {"decision_id": "d1", "result": {"x": 1}}
+        rec = {"decision_id": "d1", "writes": "experiment_result",
+               "result": {"metrics": {"mse": 0.1}}}
         from research_runtime.evidence_hash import seal_with_hash
         rec = seal_with_hash(rec)
         (tmp_path / "ev2.json").write_text(json.dumps(rec), encoding="utf-8")
@@ -167,15 +169,17 @@ class TestEvidenceHashClosedLoop:
         mock = MockGenerate([])
         d = ResearchDirector(mock, ledger_dir=tmp_path / "ledger")
         ev_dir = tmp_path / "evidence"
+        engines = {"engine": lambda p: {"run_id": "r1",
+                                        "metrics": {"mse": 0.1}}}
         rt = ActionRuntime(
-            capabilities={}, director=d, evidence_dir=ev_dir,
+            capabilities=engines, director=d, evidence_dir=ev_dir,
             remaining_budget=lambda: {"actions": 10, "experiments": 3},
-            frozen_contract_sha="s", resolved_evidence_count=lambda: 0,
+            frozen_contract_sha="s", resolved_evidence_count=lambda: 1,
             handler_context=HandlerContext(artifacts_dir=ev_dir / "artifacts",
-                                           capabilities={}),
+                                           capabilities=engines),
         )
         dec = parse_decision(
-            act("DISCOVER_QUESTION", target_question="real question"),
+            act("RUN_EXPERIMENT", target_question="real experiment"),
             decision_id="loop_dq1").decision
         result = rt.execute(dec)
         assert result.status == "EXECUTED"
@@ -191,9 +195,53 @@ class TestEvidenceHashClosedLoop:
 
     def test_tampered_evidence_is_rejected(self, tmp_path):
         from research_runtime.evidence_hash import seal_with_hash
-        rec = seal_with_hash({"decision_id": "d1", "result": {"x": 1}})
+        rec = seal_with_hash({"decision_id": "d1",
+                              "writes": "experiment_result",
+                              "result": {"metrics": {"mse": 0.1}}})
         rec["result"]["x"] = 999  # tamper after sealing
         (tmp_path / "ev.json").write_text(json.dumps(rec), encoding="utf-8")
         resolved, issues = resolve_evidence_references(("ev",), evidence_dir=tmp_path)
         assert resolved == []
         assert any("hash mismatch" in i.reason for i in issues)
+
+
+class TestThirdRoundBugRegressions:
+    def test_invalid_llm_output_is_not_executed_as_stop(self, tmp_path):
+        gen = MockGenerate(["THIS IS NOT JSON",
+                            act("FORM_HYPOTHESIS", target_question="h",
+                                falsification_condition="f"),
+                            act("STOP_RESEARCH")])
+        r = run_autonomous_research(
+            "bad output", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5))
+        # The rejected fallback must NOT become an executed STOP.
+        assert r.turns == 3
+        assert r.state.decision_history[0] == "t1:STOP_RESEARCH:REJECTED"
+        assert r.state.decision_history[1].startswith("t2:FORM_HYPOTHESIS:")
+        assert r.stopped_by_llm  # eventual legitimate STOP
+
+    def test_resume_does_not_overwrite_sealed_evidence(self, tmp_path):
+        def gen_factory(q):
+            return MockGenerate([act("DISCOVER_QUESTION", target_question=q),
+                                 act("STOP_RESEARCH")])
+        from research_runtime.evidence_hash import HASH_FIELD
+        r1 = run_autonomous_research(
+            "first", generate=gen_factory("FIRST_RUN"),
+            workdir=tmp_path, budget=ResourceBudget(max_actions=5))
+        assert r1.stopped_by_llm
+        first = (tmp_path / "evidence" / "dec_0000.json").read_text(
+            encoding="utf-8")
+        # Simulate resume by appending a ledger row with turn=2 but no new budget.
+        ledger = tmp_path / "budget_ledger.jsonl"
+        import json as _json
+        with ledger.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps({"turn": 2, "used_actions": 0,
+                                  "used_experiments": 0}) + "\n")
+        r2 = run_autonomous_research(
+            "first", generate=gen_factory("SECOND_RUN_OVERWRITE"),
+            workdir=tmp_path, budget=ResourceBudget(max_actions=5))
+        # Global decision ids continue (dec_0002+), so dec_0000 is untouched.
+        assert (tmp_path / "evidence" / "dec_0002.json").exists()
+        after = (tmp_path / "evidence" / "dec_0000.json").read_text(
+            encoding="utf-8")
+        assert first == after  # original sealed evidence untouched

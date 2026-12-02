@@ -355,9 +355,17 @@ def run_recursive_harness_rsi_campaign(
             strategy_diff: StrategyDiff | None = None
             strategy_promo: StrategyPromotion | None = None
             if arm == "RECURSIVE_RSI" and promote:
-                # A new Improver spec is proposed with a real rule change.
+                # Each generation adds a NEW rule not already in the spec.
+                # Using a fixed two-rule rotation made gen0/gen2 NO_CHANGE
+                # and capped effective versions at 1, so recursive PASS was
+                # structurally unreachable even with ideal gains.
+                evolution_rules = ("experience_context", "failure_focus",
+                                   "narrow_scope", "regularisation_tune")
+                next_rule = next(
+                    (r for r in evolution_rules if r not in state.improver.spec.rules),
+                    None)
                 child_spec = state.improver.spec.derive_next(
-                    add_rule="experience_context" if gen == 0 else "failure_focus")
+                    add_rule=next_rule or "") if next_rule else state.improver.spec
                 strategy_diff = diff_specs(state.improver.spec, child_spec)
                 if strategy_diff.is_real_change:
                     child = ImproverVersion(
