@@ -178,3 +178,25 @@ class TestTransfer:
             metric_direction="lower", metric_name="mse")
         assert r.verdict == "PASS"
         assert "artifact:domain-matrix#r1" in r.applicability_conditions[0]
+
+
+class TestH2EvidenceRefResolution:
+    def test_fake_evidence_ref_rejected_by_resolver(self):
+        from research_runtime.generalization import evaluate_transfer
+        real = {"e1"}
+        base = dict(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", applicability_match=True,
+            metric_name="mse", metric_direction="lower",
+            seed_records=tuple({"seed": s, "metrics": {"mse": 0.3}}
+                               for s in (1, 2, 3)),
+        )
+        ok = evaluate_transfer(**base, applicability_evidence=(
+            {"evidence_ref": "e1", "condition": "covariate shift", "matched": True},),
+            evidence_resolver=lambda r: r in real)
+        assert ok.verdict == "PASS"
+        bad = evaluate_transfer(**base, applicability_evidence=(
+            {"evidence_ref": "TOTALLY_FAKE", "condition": "x", "matched": True},),
+            evidence_resolver=lambda r: r in real)
+        assert bad.verdict == "INCONCLUSIVE"

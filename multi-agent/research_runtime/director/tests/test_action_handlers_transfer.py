@@ -46,9 +46,13 @@ def _engine_out(**kw):
 
 
 def _handler(tmp_path, engine_out):
+    # H2: provide a REAL sealed evidence artifact so evidence_ref resolves.
+    ev = tmp_path / "evidence"; ev.mkdir(exist_ok=True)
+    (ev / "e1.json").write_text('{"decision_id": "prior"}', encoding="utf-8")
     ctx = HandlerContext(
         artifacts_dir=tmp_path,
-        capabilities={"target_engine": lambda d: engine_out})
+        capabilities={"target_engine": lambda d: engine_out},
+        evidence_dir=ev)
     return ctx
 
 

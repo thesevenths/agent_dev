@@ -525,3 +525,40 @@ class TestHiddenTaskRealExecution:
         assert s2.score_bundle(generation=1, arm="A", seed=1,
                                bundle=empty)["score"] == 0.0
         s.cleanup(); s2.cleanup()
+
+
+class TestHiddenMultiTaskRegression:
+    def test_multiple_hidden_tasks_do_not_crash(self, tmp_path):
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        # Frozen configs use `metric`, as campaign.py validates/requires.
+        s = HiddenScorer([
+            {"id": "h1", "metric": "experiments", "threshold": 1},
+            {"id": "h2", "metric": "experiments", "threshold": 1},
+        ], 1)
+        b1 = ResearchArtifactBundle(task_id="h1", question="q1",
+                                    experiments=[{"id": "e1"}])
+        b2 = ResearchArtifactBundle(task_id="h2", question="q2",
+                                    experiments=[{"id": "e2"}])
+        o1 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b1)
+        o2 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b2)
+        assert o1["score"] == 1.0 and o2["score"] == 1.0
+        s.cleanup()
+
+    def test_semantic_metric_maps_to_real_bundle_not_self_score(self, tmp_path):
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        s = HiddenScorer([{"id": "h1", "metric": "question_discovery_quality",
+                           "threshold": 2}], 1)
+        empty = ResearchArtifactBundle(task_id="h1", question="q",
+                                       agent_self_score=1.0)
+        assert s.score_bundle(generation=1, arm="A", seed=1,
+                              bundle=empty)["score"] == 0.0
+        s2 = HiddenScorer([{"id": "h1", "metric": "question_discovery_quality",
+                            "threshold": 2}], 1)
+        full = ResearchArtifactBundle(task_id="h1", question="q",
+                                      questions_found=["a", "b"],
+                                      agent_self_score=0.0)
+        assert s2.score_bundle(generation=1, arm="A", seed=1,
+                               bundle=full)["score"] == 1.0
+        s.cleanup(); s2.cleanup()

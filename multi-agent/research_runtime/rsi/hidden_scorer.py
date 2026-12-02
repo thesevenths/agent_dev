@@ -129,9 +129,14 @@ class HiddenScorer:
         if generation != self._terminal:
             raise RuntimeError(
                 f"hidden set only scorable at generation {self._terminal}")
-        pair = (arm, seed)
+        # BUGFIX: one query per (arm, seed, TASK). The campaign dispatches
+        # every hidden task to the runner, so keying only by (arm, seed)
+        # made multi-task campaigns crash on the second task.
+        task_id = str(getattr(bundle, "task_id", ""))
+        pair = (arm, seed, task_id)
         if pair in self._used_by:
-            raise RuntimeError(f"hidden set already queried for {arm}/{seed}")
+            raise RuntimeError(
+                f"hidden set already queried for {arm}/{seed}/{task_id}")
         self._used_by.add(pair)
         cases = json.loads(Path(self._path).read_text(encoding="utf-8"))["cases"]
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
@@ -139,7 +144,10 @@ class HiddenScorer:
         # property of the REAL research bundle. No LLM self-score is consulted.
         scores = []
         for c in cases:
-            key = str(c.get("check", ""))
+            # BUGFIX: configs freeze `metric`; legacy configs used `check`.
+            # Accept both, else a real production campaign scores 0 for every
+            # case purely because of a field-name mismatch.
+            key = str(c.get("check") or c.get("metric") or "")
             threshold = c.get("threshold")
             value = self._rubric_value(key, data)
             if value is None or threshold is None:
@@ -167,7 +175,33 @@ class HiddenScorer:
             "analysis": lambda d: len(d.get("analysis", [])),
         }
         fn = checks.get(check)
-        return float(fn(data)) if fn else None
+        if fn:
+            return float(fn(data))
+        # Capability-style metric names (e.g. "question_discovery_quality")
+        # map to the REAL bundle section that evidences them -- never to the
+        # agent's self-reported capability score.
+        semantic = {
+            "question_discovery_quality": "questions_found",
+            "hypothesis_falsifiability": "hypotheses",
+            "competing_theory_discrimination": "theories",
+            "experiment_design_quality": "experiments",
+            "experiment_execution_validity": "experiments",
+            "evidence_judgment_accuracy": "evidence_refs",
+            "counterexample_discovery": "analysis",
+            "confounder_control": "analysis",
+            "failure_experience_utilization": "analysis",
+            "unseen_task_generalization": "experiments",
+        }
+        mapped = semantic.get(check)
+        if mapped:
+            return float(checks[mapped](data))
+        if check == "overall":
+            # Fraction of research stages actually present in the bundle.
+            present = sum(1 for k in ("questions_found", "hypotheses", "theories",
+                                      "experiments", "analysis")
+                          if data.get(k))
+            return present / 5.0
+        return None
 
     def cleanup(self) -> None:
         Path(self._path).unlink(missing_ok=True)

@@ -1,6 +1,7 @@
 """ARR_EMB_RSI_01 -- independent evaluation and five-layer verdicts."""
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -68,11 +69,23 @@ def diagnosis_metrics(*, diagnoses: list[dict[str, Any]],
     controllers = set(by_controller)
     if "oracle" in controllers:
         for other in controllers - {"oracle"}:
-            o = sorted((str(d.get("case_id")), str(d.get("root_cause")))
-                       for d in diagnoses if d["controller"] == "oracle")
-            c = sorted((str(d.get("case_id")), str(d.get("root_cause")))
-                       for d in diagnoses if d["controller"] == other)
-            if o and o == c:
+            oracle_rows = [d for d in diagnoses if d["controller"] == "oracle"]
+            cand_rows = [d for d in diagnoses if d["controller"] == other]
+
+            def _sig(rows):
+                return sorted((
+                    str(d.get("case_id")), str(d.get("root_cause")),
+                    json.dumps(((d.get("proposed_intervention") or {}).get(
+                        "overrides") or {}), sort_keys=True, default=str),
+                ) for d in rows)
+
+            o, c = _sig(oracle_rows), _sig(cand_rows)
+            # Detect both direct cause leakage AND intervention-table leakage:
+            # a candidate is invalid if it reproduces the oracle's root cause
+            # AND its executable overrides on the same cases.
+            same_cause = [(a[0], a[1]) for a in o] == [(a[0], a[1]) for a in c]
+            same_overrides = [(a[0], a[2]) for a in o] == [(a[0], a[2]) for a in c]
+            if o and ((o == c) or (same_cause and same_overrides)):
                 leakage = True
     return {"by_controller": by_controller, "n_diagnoses": len(diagnoses),
             "gt_leakage_detected": leakage}

@@ -94,17 +94,28 @@ class ActionRuntime:
             # P0-D1: allowlist trusted handlers only (identity or same
             # module+qualname as a registered handler). None disables an
             # action (used by tests to prove ACTION_UNAVAILABLE).
+            import inspect
+            import sys
             trusted = set(DEFAULT_HANDLERS.values())
-            trusted_ids = {(f.__module__, f.__qualname__) for f in trusted}
+            # Trusted module ROOTS -- but verify the function really belongs
+            # to that module by identity in its namespace, not by a spoofable
+            # __module__/__qualname__ string pair.
+            trusted_roots = ("research_runtime.discovery_engine",)
             for action, fn in overrides.items():
                 if fn is None:
                     continue  # explicit disable, validated below
                 if self._allow_untrusted_overrides:
                     continue
-                if fn in trusted or (fn.__module__, fn.__qualname__) in trusted_ids:
+                if fn in trusted:
                     continue
-                # Discovery engine handlers are a trusted package.
-                if fn.__module__.startswith("research_runtime.discovery_engine"):
+                owner = inspect.getmodule(fn)
+                owner_name = getattr(owner, "__name__", "")
+                really_defined = any(
+                    v is fn for v in vars(owner).values()
+                ) if owner is not None else False
+                if really_defined and any(
+                        owner_name == r or owner_name.startswith(r + ".")
+                        for r in trusted_roots):
                     continue
                 raise RuntimeError(
                     f"untrusted handler override for {action.value}: "

@@ -101,7 +101,9 @@ class TransferResult(BaseModel):
 
 
 def _applicability_conditions(
-        evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]])         -> tuple[str, ...] | None:
+        evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+        evidence_resolver: Any | None = None,
+) -> tuple[str, ...] | None:
     """Validate real applicability evidence and return matched conditions.
 
     P0-H2: a bare ``applicability_match=True`` boolean is an assertion, not
@@ -118,6 +120,15 @@ def _applicability_conditions(
         condition = rec.get("condition")
         if not isinstance(ref, str) or not ref.strip():
             return None
+        # H2 residual: a non-empty string is NOT a real evidence reference.
+        # Production passes a resolver bound to the sealed evidence store;
+        # without one, only structural checks are possible (marked as such).
+        if evidence_resolver is not None:
+            try:
+                if not evidence_resolver(ref.strip()):
+                    return None
+            except Exception:
+                return None
         if not isinstance(condition, str) or not condition.strip():
             return None
         if rec.get("matched") is not True:
@@ -134,6 +145,7 @@ def evaluate_transfer(
     metric_direction: str = "higher", metric_name: str = "",
     seed_records: tuple[dict[str, Any], ...] = (),
     applicability_evidence: tuple[dict[str, Any], ...] = (),
+    evidence_resolver: Any | None = None,
 ) -> TransferResult:
     """A transfer only PASSES with real per-seed execution records.
 
@@ -153,7 +165,8 @@ def evaluate_transfer(
     )
     # P0-H2: the boolean alone is never sufficient. Require real evidence
     # records with a citation, a named condition and an explicit match.
-    conditions = _applicability_conditions(applicability_evidence)
+    conditions = _applicability_conditions(
+        applicability_evidence, evidence_resolver)
     if not applicability_match or conditions is None:
         result.failure_reason = (
             "applicability_match boolean alone is not evidence; require "

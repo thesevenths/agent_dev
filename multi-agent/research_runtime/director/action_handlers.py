@@ -472,6 +472,7 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
         applicability_match=bool(changes.get("applicability_match", False)),
         applicability_evidence=tuple(applicability_evidence),
         seed_records=tuple(seed_records),
+        evidence_resolver=lambda ref: ref in ctx.resolved_evidence_ids(),
         metric_direction=str(changes.get("metric_direction", "higher")),
         metric_name=metric_name,
     )
