@@ -443,6 +443,22 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
             "TRANSFER requires target_baseline in proposed_changes; "
             "cannot claim transfer without a target-domain baseline")
     metric_name = str(changes.get("metric_name", ""))
+    # P0-H3: the Director must not forward an LLM-generated boolean as
+    # applicability evidence, nor let a parameter list stand in for execution.
+    # Both inputs must come from the REAL target-engine result.
+    seed_records = out.get("seed_records")
+    if not isinstance(seed_records, (tuple, list)) or len(seed_records) < 3:
+        raise ActionUnavailableError(
+            "TRANSFER requires >=3 real per-seed execution records from the "
+            "target-domain engine; an applicability_match boolean is not evidence")
+    applicability_evidence = (
+        out.get("applicability_evidence")
+        or changes.get("applicability_evidence"))
+    if not isinstance(applicability_evidence, (tuple, list)) \
+            or not applicability_evidence:
+        raise ActionUnavailableError(
+            "TRANSFER requires applicability_evidence records with cited "
+            "conditions; an applicability_match boolean alone is not evidence")
     evidence = evaluate_transfer(
         source_domain=str(changes.get("source_domain", "")),
         source_theory=str(changes.get("source_theory", "")),
@@ -452,6 +468,8 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
         target_metrics={k: float(v) for k, v in out["metrics"].items()
                         if isinstance(v, (int, float))},
         applicability_match=bool(changes.get("applicability_match", False)),
+        applicability_evidence=tuple(applicability_evidence),
+        seed_records=tuple(seed_records),
         metric_direction=str(changes.get("metric_direction", "higher")),
         metric_name=metric_name,
     )
