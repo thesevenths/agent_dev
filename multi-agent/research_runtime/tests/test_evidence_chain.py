@@ -6,10 +6,11 @@ from dataclasses import replace
 
 import pytest
 
+from research_runtime.evidence_hash import canonical_bytes
 from research_runtime.evidence_chain import EvidenceChain, EvidenceManifest
 
 
-def _chain(tmp_path, contract="contract_v1"):
+def _chain(tmp_path, contract="a" * 64):
     return EvidenceChain(tmp_path / "chain", frozen_contract_sha=contract)
 
 
@@ -20,6 +21,7 @@ def _fixture(tmp_path):
         "run_id": "run1", "dataset_version": "ds1", "configuration_hash": "cfg1",
         "code_commit": "abc", "engine_version": "eng1",
         "evaluation_version": "contract_v1", "split_hash": "split1",
+        "evaluation_contract_sha256": "a" * 64,
         "random_seeds": [1, 2],
     }
     c.record_run(run)
@@ -30,6 +32,7 @@ def _fixture(tmp_path):
         dataset_id="ds", dataset_version="ds1", split_hash="split1",
         configuration_hash="cfg1", code_commit="abc", engine_version="eng1",
         evaluation_version="contract_v1", random_seeds=(1, 2),
+        evaluation_contract_sha256="a" * 64,
         metrics={"mean": 2.0}, created_at="2026-01-01T00:00:00Z",
     )
     c.persist_manifest(m)
@@ -114,3 +117,49 @@ class TestEvidenceChain:
         )
         ok, reason = c.verifier()(fact, "SUPPORTED")
         assert ok, reason
+
+
+class TestP1ContractBindingAndPathSafety:
+    def test_contract_mismatch_rejects_old_evidence(self, tmp_path):
+        c, m = _fixture(tmp_path)
+        assert c.verify("ev1").valid
+        # A DIFFERENT frozen contract must invalidate old evidence.
+        c2 = EvidenceChain(tmp_path / "chain", frozen_contract_sha="b" * 64)
+        r = c2.verify("ev1")
+        assert not r.valid
+        assert "evaluation_contract_mismatch" in r.failed_checks
+
+    def test_missing_contract_sha_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="frozen_contract_sha256"):
+            EvidenceChain(tmp_path / "chain", frozen_contract_sha="")
+        with pytest.raises(ValueError, match="frozen_contract_sha256"):
+            EvidenceChain(tmp_path / "chain", frozen_contract_sha="short")
+
+    def test_path_traversal_ids_rejected(self, tmp_path):
+        c, _ = _fixture(tmp_path)
+        for bad in ("../../outside", "/etc/passwd", "a/b", "", "..", "a\\b"):
+            with pytest.raises(ValueError):
+                c.store_raw_data(bad, {"x": 1})
+            assert c.load_manifest(bad) is None
+
+    def test_no_overwrite_and_symlink_rejected(self, tmp_path):
+        c, m = _fixture(tmp_path)
+        with pytest.raises(ValueError, match="already exists"):
+            c.store_raw_data("ev1", {"other": 1})
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        try:
+            (c.raw_dir / "link.json").symlink_to(outside)
+        except OSError:
+            pytest.skip("symlink creation not permitted on this platform")
+        with pytest.raises(ValueError, match="already exists"):
+            c.store_raw_data("link", {"x": 1})
+
+    def test_manifest_without_contract_field_rejected(self, tmp_path):
+        c, m = _fixture(tmp_path)
+        # Remove the contract field from the persisted manifest -> fail closed.
+        p = c.manifests_dir / "ev1.json"
+        raw = json.loads(p.read_bytes())
+        raw["evaluation_contract_sha256"] = ""
+        p.write_bytes(canonical_bytes(raw))
+        assert not c.verify("ev1").valid

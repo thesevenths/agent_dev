@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,8 @@ class EvidenceManifest:
     code_commit: str = ""
     engine_version: str = ""
     evaluation_version: str = ""
+    # P1-4: INDEPENDENT contract identity -- NEVER conflated with version.
+    evaluation_contract_sha256: str = ""
     random_seeds: tuple[int, ...] = ()
     metrics: dict[str, float] = None  # type: ignore[assignment]
     metric_recomputation_record: dict[str, Any] = None  # type: ignore[assignment]
@@ -65,6 +69,7 @@ class EvidenceManifest:
             "configuration_hash": self.configuration_hash,
             "code_commit": self.code_commit, "engine_version": self.engine_version,
             "evaluation_version": self.evaluation_version,
+            "evaluation_contract_sha256": self.evaluation_contract_sha256,
             "random_seeds": list(self.random_seeds), "metrics": dict(self.metrics),
             "metric_recomputation_record": dict(self.metric_recomputation_record),
             "verification_record": dict(self.verification_record),
@@ -82,8 +87,14 @@ class ChainResult:
 class EvidenceChain:
     """Persist and verify evidence manifests against on-disk artifacts."""
 
-    def __init__(self, root: str | Path, *, frozen_contract_sha: str = ""):
-        self.root = Path(root)
+    def __init__(self, root: str | Path, *, frozen_contract_sha: str):
+        # P1-4: contract SHA is MANDATORY and runtime-injected. No empty-string
+        # default: an unbound chain cannot be constructed at all.
+        if not re.fullmatch(r"[0-9a-f]{64}", str(frozen_contract_sha or "")):
+            raise ValueError(
+                "EvidenceChain requires a 64-hex frozen_contract_sha256; "
+                "no default/empty contract is allowed")
+        self.root = Path(root).resolve()
         self.manifests_dir = self.root / "manifests"
         self.raw_dir = self.root / "raw_data"
         self.runs_dir = self.root / "runs"
@@ -91,12 +102,49 @@ class EvidenceChain:
             d.mkdir(parents=True, exist_ok=True)
         self.frozen_contract_sha = frozen_contract_sha
 
+    @staticmethod
+    def _safe_id(value: str, label: str) -> str:
+        """P1-5: strict id validation + containment for all path components."""
+        s = str(value or "")
+        if not s or s in (".", ".."):
+            raise ValueError(f"{label} is empty or traversal")
+        if any(ch in s for ch in ("/", "\\", "\x00")):
+            raise ValueError(f"{label} contains a path separator")
+        if Path(s).is_absolute() or ".." in Path(s).parts:
+            raise ValueError(f"{label} is absolute or traverses")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", s):
+            raise ValueError(f"{label} has illegal characters")
+        return s
+
+    def _contained(self, path: Path, base: Path) -> Path:
+        """Reject symlinks and any resolved path outside `base`."""
+        resolved = path.resolve()
+        if resolved != base.resolve() and base.resolve() not in resolved.parents:
+            raise ValueError(f"path escapes evidence root: {path}")
+        return resolved
+
+    @staticmethod
+    def _exclusive_write(path: Path, data: bytes) -> None:
+        """P1-5: exclusive create + atomic replace so interrupted writes never
+        leave a partial file that looks like complete evidence."""
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)  # atomic; path did not exist before
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def store_raw_data(self, evidence_id: str, payload: dict[str, Any]) -> tuple[str, str]:
-        path = self.raw_dir / f"{evidence_id}.json"
-        if path.exists():
-            raise ValueError(f"raw data for {evidence_id} already exists; no overwrite")
-        path.write_bytes(canonical_bytes(payload))
-        return str(path), _sha_bytes(path.read_bytes())
+        eid = self._safe_id(evidence_id, "evidence_id")
+        target = self._contained(self.raw_dir / f"{eid}.json", self.raw_dir)
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"raw data for {eid} already exists; no overwrite")
+        self._exclusive_write(target, canonical_bytes(payload))
+        return str(target), _sha_bytes(target.read_bytes())
 
     def bind_engine_execution(
         self, *, decision_id: str, engine_output: dict[str, Any],
@@ -118,8 +166,10 @@ class EvidenceChain:
         missing = [k for k in required if not engine_output.get(k)]
         if missing:
             raise ValueError(f"engine output lacks provenance: {missing}")
-        run_id = str(engine_output.get("run_id") or decision_id)
-        evidence_id = f"{decision_id}_{run_id}"
+        safe_decision = self._safe_id(decision_id, "decision_id")
+        run_id = self._safe_id(
+            str(engine_output.get("run_id") or safe_decision), "run_id")
+        evidence_id = f"{safe_decision}_{run_id}"
         # Raw data is the engine's ACTUAL result, so metrics are recomputable.
         raw_payload = {
             "metrics": engine_output["metrics"],
@@ -143,6 +193,8 @@ class EvidenceChain:
             "code_commit": engine_output["code_commit"],
             "engine_version": engine_output["engine_version"],
             "evaluation_version": engine_output["evaluation_version"],
+            # P1-4: Runtime-injected, NEVER from engine_output/LLM.
+            "evaluation_contract_sha256": self.frozen_contract_sha,
             "random_seeds": tuple(engine_output["random_seeds"]),
         })
         manifest = EvidenceManifest(
@@ -158,6 +210,7 @@ class EvidenceChain:
             code_commit=str(engine_output["code_commit"]),
             engine_version=str(engine_output["engine_version"]),
             evaluation_version=str(engine_output["evaluation_version"]),
+            evaluation_contract_sha256=self.frozen_contract_sha,
             random_seeds=tuple(engine_output["random_seeds"]),
             metrics={k: float(v) for k, v in engine_output["metrics"].items()
                      if isinstance(v, (int, float))},
@@ -169,17 +222,19 @@ class EvidenceChain:
 
     def record_run(self, run_record: dict[str, Any]) -> None:
         """Persist an engine execution record (immutable)."""
-        rid = str(run_record.get("run_id", ""))
-        if not rid:
-            raise ValueError("run record lacks run_id")
-        path = self.runs_dir / f"{rid}.json"
-        if path.exists():
+        rid = self._safe_id(run_record.get("run_id", ""), "run_id")
+        path = self._contained(self.runs_dir / f"{rid}.json", self.runs_dir)
+        if path.exists() or path.is_symlink():
             raise ValueError(f"run {rid} already recorded; no overwrite")
-        path.write_bytes(canonical_bytes(seal_with_hash(run_record)))
+        self._exclusive_write(path, canonical_bytes(seal_with_hash(run_record)))
 
     def _run_record(self, run_id: str) -> dict[str, Any] | None:
-        path = self.runs_dir / f"{run_id}.json"
-        if not path.exists():
+        try:
+            rid = self._safe_id(run_id, "run_id")
+            path = self._contained(self.runs_dir / f"{rid}.json", self.runs_dir)
+        except ValueError:
+            return None
+        if not path.exists() or path.is_symlink():
             return None
         try:
             return json.loads(path.read_bytes())
@@ -187,15 +242,20 @@ class EvidenceChain:
             return None
 
     def persist_manifest(self, manifest: EvidenceManifest) -> Path:
-        path = self.manifests_dir / f"{manifest.evidence_id}.json"
-        if path.exists():
-            raise ValueError(f"manifest {manifest.evidence_id} already exists")
-        path.write_bytes(canonical_bytes(seal_with_hash(manifest.to_dict())))
+        eid = self._safe_id(manifest.evidence_id, "evidence_id")
+        path = self._contained(self.manifests_dir / f"{eid}.json", self.manifests_dir)
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"manifest {eid} already exists")
+        self._exclusive_write(path, canonical_bytes(seal_with_hash(manifest.to_dict())))
         return path
 
     def load_manifest(self, evidence_id: str) -> dict[str, Any] | None:
-        path = self.manifests_dir / f"{evidence_id}.json"
-        if not path.exists():
+        try:
+            eid = self._safe_id(evidence_id, "evidence_id")
+            path = self._contained(self.manifests_dir / f"{eid}.json", self.manifests_dir)
+        except ValueError:
+            return None
+        if not path.exists() or path.is_symlink():
             return None
         try:
             return json.loads(path.read_bytes())
@@ -276,10 +336,15 @@ class EvidenceChain:
                     failed.append(f"missing_{field}")
                 elif str(rval) != str(mval):
                     failed.append(check)
-            if self.frozen_contract_sha:
-                if not rec.get("evaluation_version") or \
-                        str(rec["evaluation_version"]) != self.frozen_contract_sha:
-                    failed.append("evaluation_contract_mismatch")
+            # P1-4: contract identity is a SEPARATE field. evaluation_version
+            # is descriptive metadata and must not be compared to a SHA.
+            m_contract = str(rec.get("evaluation_contract_sha256") or "")
+            r_contract = str(run.get("evaluation_contract_sha256") or "")
+            if m_contract != self.frozen_contract_sha or \
+                    r_contract != self.frozen_contract_sha:
+                failed.append("evaluation_contract_mismatch")
+            if not rec.get("evaluation_version"):
+                failed.append("missing_evaluation_version")
             if not rec.get("random_seeds") or not run.get("random_seeds") or \
                     list(rec["random_seeds"]) != list(run["random_seeds"]):
                 failed.append("seeds_mismatch")

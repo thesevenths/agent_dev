@@ -377,9 +377,11 @@ def run_autonomous_research(
     # §5: real evidence chain bound to engine execution records. Used as the
     # EvidenceValidator's artifact verifier so promotions require real data.
     from ..evidence_chain import EvidenceChain
+    # P1-4: Runtime-injected frozen contract SHA. NEVER read from `options`
+    # (LLM/caller-controlled); use the value captured at run start.
     evidence_chain = EvidenceChain(
         root / "evidence_chain",
-        frozen_contract_sha=str(options.get("evaluation_contract_sha", "")),
+        frozen_contract_sha=frozen_contract_sha_at_creation,
     )
     budget_ledger_path = root / "budget_ledger.jsonl"
     restored_turns = 0
