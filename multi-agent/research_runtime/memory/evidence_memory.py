@@ -141,8 +141,13 @@ class EvidenceValidator:
     def __init__(
         self,
         artifact_verifier: Callable[[ExperimentFact, str], tuple[bool, str]] | None = None,
+        replication_resolver: Callable[[str, dict[str, Any]], tuple[bool, str]] | None = None,
     ):
         self.artifact_verifier = artifact_verifier
+        # P0-C: resolver(verification_experiment_id, verification_record)
+        # MUST verify a SECOND independent chain exists with its own raw data
+        # and recomputed result_hash. Without one, REPLICATED is unreachable.
+        self.replication_resolver = replication_resolver
 
     def validate(
         self, *, current: KnowledgeItem, fact: ExperimentFact,
@@ -173,16 +178,44 @@ class EvidenceValidator:
                 "fact belongs to a different experiment than the claim")
         if target_state == "REPLICATED":
             vr = fact.verification_record
-            if not vr.get("independent", False) or not vr.get("evaluator_id") \
-                    or not vr.get("verification_experiment_id") \
-                    or not vr.get("result_hash"):
+            required = ("verification_experiment_id", "evaluator_id",
+                        "result_hash", "independent_dataset")
+            if not all(vr.get(k) for k in required):
                 return ValidationResult(
                     False, current.state,
-                    "REPLICATED needs independent verification record")
+                    f"REPLICATED needs verification_record with {required}")
+            if not vr.get("independent", False):
+                return ValidationResult(False, current.state,
+                                        "REPLICATED needs independent flag")
+            if str(vr["verification_experiment_id"]) == fact.experiment_id:
+                return ValidationResult(
+                    False, current.state,
+                    "verification experiment must differ from source")
+            # P0-C1: a boolean/string is NOT a second chain. Require a real
+            # independent execution record resolvable on disk.
+            if self.replication_resolver is None:
+                return ValidationResult(
+                    False, current.state,
+                    "no replication_resolver; REPLICATED is fail-closed")
+            try:
+                ok, reason = self.replication_resolver(
+                    str(vr["verification_experiment_id"]), vr)
+            except Exception as exc:
+                ok, reason = False, f"replication resolver error: {exc}"
+            if not ok:
+                return ValidationResult(
+                    False, current.state,
+                    f"independent replication chain not verified: {reason}")
             if str(vr.get("verification_experiment_id")) == fact.experiment_id:
                 return ValidationResult(
                     False, current.state,
                     "verification experiment must differ from source experiment")
+        # P0-C4: promotion requires statistical power, not just field presence.
+        if len(fact.random_seeds) < 3 or not fact.uncertainty:
+            return ValidationResult(
+                False, current.state,
+                "insufficient power: need >=3 random_seeds and uncertainty "
+                "estimates for SUPPORTED/REPLICATED")
         if self.artifact_verifier is None:
             return ValidationResult(
                 False, current.state,

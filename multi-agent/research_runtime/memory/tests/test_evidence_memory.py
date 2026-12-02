@@ -20,6 +20,11 @@ def _verifier(fact, target):
     return True, "test artifact verified"
 
 
+def _resolver(vid, vr):
+    """TEST DOUBLE: accepts a distinct verification id with a real result hash."""
+    return bool(vid and vid != "exp1" and vr.get("result_hash")), "test replication verified"
+
+
 def _fact(**kw):
     base = dict(
         experiment_id="exp1", hypothesis_id="h1", theory_id="t1",
@@ -83,12 +88,14 @@ class TestPromotion:
         em = EvidenceMemory(store, EvidenceValidator(_verifier))
         stored = em.record_experiment(_fact())
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
-        with pytest.raises(ValueError, match="independent verification"):
+        with pytest.raises(ValueError, match="verification_record with"):
             em.promote(item_id=stored.item_id, fact=_fact(),
                        target_state="REPLICATED")
         verified = _fact(verification_record={
             "independent": True, "evaluator_id": "eval_x",
-            "verification_experiment_id": "exp_indep", "result_hash": "h1"})
+            "verification_experiment_id": "exp_indep", "result_hash": "h1",
+            "independent_dataset": "ds_indep"})
+        em.validator.replication_resolver = _resolver
         rep = em.promote(item_id=stored.item_id, fact=verified,
                          target_state="REPLICATED")
         assert rep.state == "REPLICATED"
@@ -174,7 +181,31 @@ class TestFailClosedValidator:
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
         verified = _fact(verification_record={
             "independent": True, "evaluator_id": "e",
-            "verification_experiment_id": "exp1", "result_hash": "h"})
+            "verification_experiment_id": "exp1", "result_hash": "h",
+            "independent_dataset": "ds_indep"})
         with pytest.raises(ValueError, match="must differ"):
             em.promote(item_id=stored.item_id, fact=verified,
                        target_state="REPLICATED")
+
+
+class TestP0CReplication:
+    def test_replicated_without_resolver_denied(self, tmp_path):
+        store = ResearchMemoryStore(tmp_path / "m.jsonl")
+        em = EvidenceMemory(store, EvidenceValidator(_verifier))  # no resolver
+        stored = em.record_experiment(_fact())
+        em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
+        verified = _fact(verification_record={
+            "independent": True, "evaluator_id": "e",
+            "verification_experiment_id": "exp2", "result_hash": "h",
+            "independent_dataset": "ds2"})
+        with pytest.raises(ValueError, match="no replication_resolver"):
+            em.promote(item_id=stored.item_id, fact=verified,
+                       target_state="REPLICATED")
+
+    def test_promotion_requires_seeds_and_uncertainty(self, tmp_path):
+        store = ResearchMemoryStore(tmp_path / "m.jsonl")
+        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        weak = _fact(random_seeds=(1,), uncertainty={"mse": 0.01})
+        stored = em.record_experiment(weak)
+        with pytest.raises(ValueError, match="insufficient power"):
+            em.promote(item_id=stored.item_id, fact=weak, target_state="SUPPORTED")
