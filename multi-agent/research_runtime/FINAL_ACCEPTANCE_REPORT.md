@@ -25,7 +25,9 @@ Working HEAD: see `git rev-parse HEAD` at read time (report ships with code).
 | P0-E hidden task dispatch | STATIC_PASS | HiddenTask strips answer/rubric, bundle scoring, self-score ignored |
 | P0-E5/E6 GT leakage | STATIC_PASS | oracle-identical detection → INCONCLUSIVE; GT-leaked knowledge rejected |
 | P0-F capability contract | STATIC_PASS | evaluate_capability wired; science stays INCONCLUSIVE w/o verifier |
+| P0-G1 task-seed grouping | STATIC_PASS | paired_gate group_by_task + terminal gates; single task → INCONCLUSIVE |
 | P0-G4 z/t statistic | STATIC_PASS | Student-t critical; n<3 never significant |
+| P0-H1/H2/H3 transfer | STATIC_PASS | real seed_records + applicability_evidence; default arrays/boolean rejected |
 | P0-I budget/state integrity | STATIC_PASS | hash chain + seal on restore, tamper rejected |
 | P0-J/K1/K2 action contracts | STATIC_PASS | real counterexample, bound verification, strategy diff |
 | P0-A1/A2 execution trust root | **BLOCKED** | self-attestation loop; needs server-signed run-id + external evaluator. No HSM/service in env. |
@@ -41,5 +43,16 @@ fixed in pure software. 6 P0 items (execution identity/self-attestation and
 oracle-leakage design) require an external trust root or experiment redesign and
 are explicitly **BLOCKED**, not papered over. No scientific capability is claimed
 as PASS without independent evidence.
+
+## Remaining known gaps (honest)
+
+1. **A-1/A-2 execution trust root (BLOCKED)**: engine dict self-attestation
+   remains. A server-signed run-id / external evaluator is required; no such
+   service exists in this environment. Do NOT claim forged-proof execution.
+2. **Multi-hidden-task statistical PASS**: the terminal gate now correctly
+   refuses a single hidden task (n=1 → INCONCLUSIVE), but the campaign stores
+   hidden scores per seed, not per (task,seed), so a genuine multi-task PASS
+   path is not yet implemented. This is an honest INCONCLUSIVE, not a fake PASS.
+3. **Real E2E**: all scientific-effect claims remain INCONCLUSIVE (no LLM/SciNet++).
 
 **Engineering closure ≠ autonomous-research capability certification.**

@@ -89,3 +89,28 @@ paths bypass unified machine. Each gets explicit capability status in MODEL_SPEC
 6. Budget/state: I-1/I-2
 7. P1 + support matrix
 8. Full regression + adversarial re-audit + reports + push
+
+## Repair status (updated after implementation)
+
+Single-defect commits (HEAD at time of writing: see `git log --oneline`):
+- 5e7bd768f P0-B (credential + chain)
+- d307402e8 P0-D1/D3 (allowlist + plan gate)
+- d1a9d0777 P0-J/K1/K2 (theory/verification/strategy)
+- c5f32d452 P0-I1/I2 (budget/state integrity)
+- 87da3296d P0-E (hidden task runner)
+- 0e06fbc66 P0-E5/E6 (oracle leakage detection)
+- be6ae2781 P0-E6 (GT-leaked knowledge)
+- d47e057ab P0-F (capability contract wiring)
+- fd9825032 P0-C1/C4 (replication + power)
+- 19921e6bf P0-H1 (real per-seed records)
+- 8124d1694 P0-H2 (applicability evidence)
+- 6ce37a910 P0-G1/H3 (task-grouped terminal gates)
+
+BLOCKED (cannot be fixed in pure software, no external trust root):
+A-1, A-2, A-P1 (seal trust anchor), E-2 (arr_runner authenticity), E-6 root cause
+(GT was injected into the benchmark design — now DETECTED and downgraded, but the
+benchmark itself cannot measure genuine transfer).
+
+REMAINING GAP: campaign stores hidden scores per seed, not per (task, seed);
+terminal statistics are correctly INCONCLUSIVE for a single task, but a genuine
+multi-task PASS path is not implemented (honest INCONCLUSIVE).
