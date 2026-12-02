@@ -61,7 +61,21 @@ def diagnosis_metrics(*, diagnoses: list[dict[str, Any]],
         ece = sum(bins[i] / max(1, len(rows)) * abs(
             correct[i] / max(1, bins[i]) - (i + 0.5) / 5) for i in range(5))
         vals["confidence_ece"] = round(ece, 4)
-    return {"by_controller": by_controller, "n_diagnoses": len(diagnoses)}
+    # P0-E5: detect the oracle-leakage trap. If a "candidate" controller's
+    # per-case diagnoses are byte-identical to the oracle's, the causal
+    # comparison is tautological and CANNOT support a scientific conclusion.
+    leakage = False
+    controllers = set(by_controller)
+    if "oracle" in controllers:
+        for other in controllers - {"oracle"}:
+            o = sorted((str(d.get("case_id")), str(d.get("root_cause")))
+                       for d in diagnoses if d["controller"] == "oracle")
+            c = sorted((str(d.get("case_id")), str(d.get("root_cause")))
+                       for d in diagnoses if d["controller"] == other)
+            if o and o == c:
+                leakage = True
+    return {"by_controller": by_controller, "n_diagnoses": len(diagnoses),
+            "gt_leakage_detected": leakage}
 
 
 def causal_stats(*, comparisons: dict[str, list[dict[str, Any]]],
@@ -109,6 +123,20 @@ def five_verdicts(*, engineering: dict[str, Any], integrity: dict[str, Any],
                      causal.get("meets_mme"))
     causal_reject = bool(causal.get("oracle_effect") is False or
                          causal.get("candidate_beats_base") is False)
+    # P0-E5/E6: if the candidate is the oracle (identical diagnoses) the
+    # benchmark cannot measure recursive improvement. Fail closed.
+    leakage = bool(diagnosis.get("gt_leakage_detected")) or \
+        bool(integrity.get("gt_leakage_detected"))
+    if leakage:
+        return {
+            "engineering": _gate("engineering", eng_ok),
+            "benchmark_integrity": "FAIL",
+            "diagnosis": "INCONCLUSIVE",
+            "intervention": "INCONCLUSIVE",
+            "causal_improvement": "INCONCLUSIVE",
+            "reason": "GT leakage: candidate diagnoses identical to oracle; "
+                      "causal comparison is tautological",
+        }
     return {
         "engineering": _gate("engineering", eng_ok),
         "benchmark_integrity": _gate("integrity", integ_ok),
