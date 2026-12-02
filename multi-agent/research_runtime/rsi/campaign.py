@@ -614,8 +614,12 @@ def run_recursive_harness_rsi_campaign(
                          candidate_score=arm_hidden[s])
             for s in common
         ]
+        # G-1: seeds are repeated measures, not independent units. Gate on
+        # independent TASKS; with a single hidden task this correctly yields
+        # INSUFFICIENT_POWER instead of inflating n by seed count.
         final_gate = paired_promotion_gate(
-            final_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+            final_samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
+            group_by_task=True)
         final_gates[arm] = final_gate
         result.verdicts[f"{arm}_EXECUTION"] = (
             "IMPROVED" if final_gate.decision == "PROMOTE" else "INCONCLUSIVE")
@@ -672,8 +676,10 @@ def run_recursive_harness_rsi_campaign(
             causal = PairedResult(0, 0.0, 0.0, 0.0, cfg.mme, cfg.min_seeds, 0,
                                   "INSUFFICIENT_POWER", "too few paired seeds")
         else:
+            # G-1: group by independent task, not seed.
             causal = paired_promotion_gate(
-                causal_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+                causal_samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
+                group_by_task=True)
         result.verdicts["RECURSIVE_VS_HARNESS_CAUSAL"] = causal.decision
         result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = (
             "PASS" if causal.decision == "PROMOTE" else "INCONCLUSIVE")

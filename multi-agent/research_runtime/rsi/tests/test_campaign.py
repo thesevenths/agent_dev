@@ -416,7 +416,10 @@ class TestThirdRoundRSIRegressions:
             if p["arm"] == "RECURSIVE_RSI" and p["decision"] == "PROMOTED"
         }
         assert len(distinct) >= 2, "RECURSIVE PASS structurally unreachable"
-        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "PASS"
+        # G-1: with a SINGLE hidden task, seeds are repeated measures, not
+        # independent units. n=1 => insufficient power => INCONCLUSIVE.
+        # A genuine PASS needs >=min_seeds DISTINCT hidden tasks.
+        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
 
     def test_noop_strategy_execution_is_not_executed(self):
         from research_runtime.rsi import ImproverSpec, ImproverVersion
