@@ -408,6 +408,7 @@ def run_autonomous_research(
             evidence_dir=evidence_dir)[0]),
         handler_context=handler_ctx,
         overrides=handler_overrides,  # REAL discovery handlers by default
+        require_approved_plan=not bool(options.get("disable_plan_gate", False)),
     )
 
     stopped_by_llm = False

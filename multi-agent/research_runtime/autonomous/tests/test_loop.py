@@ -279,7 +279,7 @@ class TestDiscoveryWiredIntoLoop:
         r = run_autonomous_research(
             "find gaps", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
-            options={"capabilities": lit, "objective_id": "disc_obj"},
+            options={"capabilities": lit, "disable_plan_gate": True, "objective_id": "disc_obj"},
         )
         assert r.stopped_by_llm
         artifacts = list((tmp_path / "evidence" / "artifacts").glob(
@@ -295,7 +295,7 @@ class TestDiscoveryWiredIntoLoop:
         r = run_autonomous_research(
             "x", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
-            options={"objective_id": "noctx"},
+            options={"disable_plan_gate": True, "objective_id": "noctx"},
         )
         assert r.stopped_by_llm
         assert any("ACTION_UNAVAILABLE" in f for f in r.state.failures)
@@ -331,7 +331,7 @@ class TestEvidenceMemoryWiredIntoLoop:
             "exp", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
             options={"capabilities": {"engine": engine},
-                     "objective_id": "em_obj", "handler_overrides": {}},
+                     "disable_plan_gate": True, "objective_id": "em_obj", "handler_overrides": {}},
         )
         assert r.stopped_by_llm
         from research_runtime.memory import ResearchMemoryStore
@@ -359,7 +359,7 @@ class TestEvidenceMemoryWiredIntoLoop:
             "exp", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
             options={"capabilities": {"engine": engine},
-                     "objective_id": "em_bad", "handler_overrides": {}},
+                     "disable_plan_gate": True, "objective_id": "em_bad", "handler_overrides": {}},
         )
         from research_runtime.memory import ResearchMemoryStore
         store = ResearchMemoryStore(tmp_path / "research_memory.jsonl")
@@ -386,7 +386,7 @@ class TestFullStateRecovery:
         r1 = run_autonomous_research(
             "recover", generate=g("FIRST"), workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
-            options={"capabilities": lit, "objective_id": "rec_obj"})
+            options={"capabilities": lit, "disable_plan_gate": True, "objective_id": "rec_obj"})
         assert (tmp_path / "research_state.json").exists()
         saved = json.loads((tmp_path / "research_state.json").read_text(encoding="utf-8"))
         assert saved["objective_id"] == "rec_obj"
@@ -396,7 +396,7 @@ class TestFullStateRecovery:
         r2 = run_autonomous_research(
             "recover", generate=MockGenerate([act("STOP_RESEARCH")]),
             workdir=tmp_path, budget=ResourceBudget(max_actions=5),
-            options={"capabilities": lit, "objective_id": "rec_obj"})
+            options={"capabilities": lit, "disable_plan_gate": True, "objective_id": "rec_obj"})
         assert r2.state.current_question == r1.state.current_question
         assert r2.state.decision_history[:len(r1.state.decision_history)] == \
                r1.state.decision_history
@@ -479,7 +479,7 @@ class TestEvidenceChainPromotion:
             "promotion", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),
             options={"capabilities": {"engine": engine},
-                     "objective_id": "prom_obj", "handler_overrides": {}},
+                     "disable_plan_gate": True, "objective_id": "prom_obj", "handler_overrides": {}},
         )
         from research_runtime.memory import ResearchMemoryStore
         store = ResearchMemoryStore(tmp_path / "research_memory.jsonl")

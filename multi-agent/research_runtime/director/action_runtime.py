@@ -65,7 +65,17 @@ class ActionRuntime:
         handler_context: HandlerContext | None = None,
         overrides: dict[ResearchAction,
                         Callable[[HandlerContext, dict[str, Any]], dict[str, Any]]] | None = None,
+        require_approved_plan: bool = False,
+        allow_untrusted_handler_overrides: bool = False,
     ):
+        # P0-D1: overrides must come from the trusted handler registry.
+        # Arbitrary injected callables could return fabricated EXECUTED
+        # payloads. Unit tests that need fake handlers opt in explicitly.
+        self._allow_untrusted_overrides = bool(allow_untrusted_handler_overrides)
+        # P0-D3: production loop passes True; unit tests exercising the
+        # handler in isolation may leave it False (they are not production
+        # research runs and never claim scientific conclusions).
+        self.require_approved_plan = bool(require_approved_plan)
         self.capabilities = dict(capabilities)
         self.director = director
         self.evidence_dir = Path(evidence_dir)
@@ -81,7 +91,26 @@ class ActionRuntime:
                             Callable[[HandlerContext, dict[str, Any]], dict[str, Any]]] = \
             dict(DEFAULT_HANDLERS)
         if overrides:
-            self.handlers.update(overrides)
+            # P0-D1: allowlist trusted handlers only (identity or same
+            # module+qualname as a registered handler). None disables an
+            # action (used by tests to prove ACTION_UNAVAILABLE).
+            trusted = set(DEFAULT_HANDLERS.values())
+            trusted_ids = {(f.__module__, f.__qualname__) for f in trusted}
+            for action, fn in overrides.items():
+                if fn is None:
+                    continue  # explicit disable, validated below
+                if self._allow_untrusted_overrides:
+                    continue
+                if fn in trusted or (fn.__module__, fn.__qualname__) in trusted_ids:
+                    continue
+                # Discovery engine handlers are a trusted package.
+                if fn.__module__.startswith("research_runtime.discovery_engine"):
+                    continue
+                raise RuntimeError(
+                    f"untrusted handler override for {action.value}: "
+                    f"{fn.__module__}.{fn.__qualname__}; "
+                    "pass allow_untrusted_handler_overrides=True only in tests")
+            self.handlers.update(overrides)  # None stays -> fail-fast missing check
 
         # Fail fast at construction: every action must have a CALLABLE handler.
         # A None/placeholder value is forbidden -- that was the no-op loophole.
@@ -92,6 +121,30 @@ class ActionRuntime:
         if missing:
             raise RuntimeError(
                 f"no real handler for actions: {missing}; no-op success is forbidden")
+
+    def _has_approved_plan(self, decision: "ResearchDecision") -> bool:
+        """An approved plan = a DESIGN_EXPERIMENT artifact that was actually
+        persisted and is referenced by this decision's input_artifacts."""
+        refs = [str(a) for a in (decision.input_artifacts or ())]
+        if not refs:
+            return False
+        # Search the artifact store for an experiment_plan record whose
+        # decision_id matches one of the referenced artifacts.
+        for ref in refs:
+            p = Path(ref)
+            if not p.is_file():
+                continue
+            try:
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if row.get("decision_id") in refs or str(p) in refs:
+                        if row.get("experiment_spec") or row.get("writes") == "experiment_plan":
+                            return True
+            except (OSError, ValueError):
+                continue
+        return False
 
     def execute(self, decision: ResearchDecision) -> ActionResult:
         # 0. A decision already marked REJECTED by the parser (invalid JSON /
@@ -128,6 +181,23 @@ class ActionRuntime:
                 decision.decision_id, status="REJECTED", reason=str(exc))
             return ActionResult(decision.decision_id, decision.selected_action,
                                 "REJECTED", reason=str(exc))
+
+        # P0-D3: RUN_EXPERIMENT declares requires_approved_plan -- ENFORCE it.
+        # A real DESIGN_EXPERIMENT artifact must exist and be referenced via
+        # input_artifacts. The LLM cannot self-declare a plan in proposed_changes.
+        if self.require_approved_plan and ACTION_REQUIREMENTS[
+                decision.selected_action].get("requires_approved_plan"):
+            plan_ok = self._has_approved_plan(decision)
+            if not plan_ok:
+                reason = (
+                    "RUN_EXPERIMENT requires a real DESIGN_EXPERIMENT artifact "
+                    "referenced in input_artifacts; no approved plan found")
+                decision.execution_status = "REJECTED"
+                decision.runtime_rejection_reason = reason
+                self.director.record_execution(
+                    decision.decision_id, status="REJECTED", reason=reason)
+                return ActionResult(decision.decision_id, decision.selected_action,
+                                    "REJECTED", reason=reason)
 
         # 2. Real handler execution -- no generic payload, no None fallback.
         # P0-8: idempotency check MUST precede the handler. Otherwise a

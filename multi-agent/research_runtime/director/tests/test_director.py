@@ -199,6 +199,7 @@ class TestActionRuntime:
             remaining_budget=lambda: {"actions": 10, "experiments": 3},
             frozen_contract_sha="frozen_sha", resolved_evidence_count=lambda: 5,
             overrides={ResearchAction.FORM_HYPOTHESIS: noop},
+            allow_untrusted_handler_overrides=True,
         )
         dec = parse_decision(
             _decision_json("FORM_HYPOTHESIS", target_question="h",
