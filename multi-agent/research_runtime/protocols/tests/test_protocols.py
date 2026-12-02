@@ -184,3 +184,37 @@ class TestBudget:
         b.used_actions = 2
         b.used_experiments = 1
         assert b.exhausted()
+
+
+class TestFrozenContractHardening:
+    def test_contract_is_immutable(self):
+        from pydantic import ValidationError
+        c = EvaluationContract(primary_metrics=("mse",), thresholds={"mse": 0.1})
+        with pytest.raises((ValidationError, TypeError)):
+            c.thresholds = {"mse": 0.0}  # type: ignore[misc]
+
+    def test_nested_proposed_changes_cannot_alter_scoreboard(self):
+        d = _decision(
+            ResearchAction.FORM_HYPOTHESIS,
+            proposed_changes={"harmless": {"nested": {"thresholds": {"mse": 0.0}}}},
+        )
+        from research_runtime.protocols import DecisionValidationError
+        with pytest.raises(DecisionValidationError, match="frozen evaluation"):
+            validate_decision(
+                d, remaining_budget={"actions": 10},
+                available_capabilities=frozenset(),
+                resolved_evidence_count=0,
+                frozen_contract_sha="sha")
+
+    def test_nested_hidden_test_ids_rejected(self):
+        d = _decision(
+            ResearchAction.FORM_HYPOTHESIS,
+            proposed_changes={"x": [{"hidden_test_case_ids": ["h1"]}]},
+        )
+        from research_runtime.protocols import DecisionValidationError
+        with pytest.raises(DecisionValidationError, match="frozen evaluation"):
+            validate_decision(
+                d, remaining_budget={"actions": 10},
+                available_capabilities=frozenset(),
+                resolved_evidence_count=0,
+                frozen_contract_sha="sha")

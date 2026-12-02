@@ -16,7 +16,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _utc_now() -> str:
@@ -74,7 +74,13 @@ class ResourceBudget(BaseModel):
 
 
 class EvaluationContract(BaseModel):
-    """Frozen evaluation rules. Hash is the identity of the scoreboard."""
+    """Frozen evaluation rules. Hash is the identity of the scoreboard.
+
+    Immutable by construction: any attempt to mutate a field raises. The
+    runtime re-verifies the SHA at every evaluation entry point.
+    """
+    model_config = ConfigDict(frozen=True)
+
     version: str = "eval_contract_v1"
     primary_metrics: tuple[str, ...] = Field(default_factory=tuple)
     secondary_metrics: tuple[str, ...] = Field(default_factory=tuple)

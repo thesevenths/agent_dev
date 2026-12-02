@@ -1,37 +1,32 @@
-"""The unified autonomous research loop.
+"""Unified autonomous research loop (source-level integrated).
 
-    objective = parse_user_objective(prompt)
-    contract  = create_frozen_evaluation_contract(objective)
-    while budget.remaining():
-        memory = research_memory.retrieve(...)
-        evidence = evidence_store.retrieve(...)
-        decision = research_director.decide(...)
-        validate / enforce permissions / enforce budget
-        result = runtime.execute(decision)
-        evidence_store.record(decision, result)
-        analysis = research_director.analyze(...)
-        research_memory.update(...)
-        state = update_research_state(...)
-    return independent_evaluator.evaluate(...)
-
-The runtime never forces "next stage". The LLM chooses the next action every
-iteration, including repeating an action or stopping.
+Directive fixes applied:
+  * §3.3/§4: real Scientific Analysis results feed the NEXT DecisionContext;
+    no string concatenation pretending to be analysis.
+  * §5: ONE ResearchMemoryStore (the simple JSONL memory is only a compat
+    reader for old records, never a parallel writer).
+  * §5.2: evidence references are resolved one-by-one (existence, hash,
+    parseability, linked experiment, dataset/config/eval versions) -- file
+    counts are NOT evidence resolution.
+  * §7: actions, tokens, experiments, wall-clock and compute budgets are
+    accumulated and persisted; exhausted budget stops LLM calls.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from ..director import ActionResult, ActionRuntime, DecisionContext, ResearchDirector
+from ..memory import KnowledgeItem, ResearchMemoryStore
 from ..protocols import (
     EvaluationContract,
     ObjectiveSpec,
     ResearchAction,
     ResearchDecision,
-    ResearchDecision as _RD,
     objective_from_prompt,
 )
 from ..protocols.objective_spec import ResourceBudget
@@ -45,7 +40,7 @@ def _sha(obj: Any) -> str:
 
 @dataclass
 class ResearchState:
-    """Mutable research state; only the runtime writes it."""
+    """Mutable research state; only the runtime writes it from real artifacts."""
     objective_id: str
     current_question: str = ""
     hypotheses: list[str] = field(default_factory=list)
@@ -55,101 +50,158 @@ class ResearchState:
     confounders: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     decision_history: list[str] = field(default_factory=list)
+    analysis_results: list[dict[str, Any]] = field(default_factory=list)
+    theory_changes: list[str] = field(default_factory=list)
     turn: int = 0
 
     def apply(self, result: ActionResult, decision: ResearchDecision) -> None:
-        """Runtime-owned state transition from an EXECUTED action."""
         self.turn += 1
         self.decision_history.append(
-            f"t{self.turn}:{decision.selected_action.value}")
+            f"t{self.turn}:{decision.selected_action.value}:{result.status}")
         if result.status != "EXECUTED":
             self.failures.append(f"{decision.decision_id}:{result.status}:{result.reason}")
             return
         writes = result.payload.get("writes", "")
         p = result.payload.get("result", {})
-        if writes == "research_question" and decision.target_question:
-            self.current_question = decision.target_question
-        elif writes == "hypothesis" and decision.target_question:
-            self.hypotheses.append(decision.target_question)
+        if writes == "research_question":
+            q = str(p.get("question") or decision.target_question)
+            if q:
+                self.current_question = q
+        elif writes == "hypothesis":
+            h = str(p.get("hypothesis") or decision.target_question)
+            if h:
+                self.hypotheses.append(h)
         elif writes == "experiment_result":
             self.completed_experiments.append(p)
         elif writes == "counterexample":
-            self.counterexamples.append(str(p.get("counterexample", "")))
+            ce = p.get("counterexample", {})
+            scenario = (ce.get("scenario", "") if isinstance(ce, dict) else str(ce))
+            if scenario:
+                self.counterexamples.append(str(scenario))
+                self.analysis_results.append({
+                    "kind": "counterexample", "decision_id": decision.decision_id,
+                    "content": ce if isinstance(ce, dict) else {"scenario": scenario},
+                })
         elif writes == "confounder_analysis":
-            self.confounders.append(str(p.get("confounder", "")))
-        elif writes in ("theory_revision", "theory"):
-            # No-handler actions carry their content in target_question;
-            # engine-backed handlers may provide an explicit "theory" field.
+            items = p.get("confounders", ()) or ()
+            for item in items:
+                if isinstance(item, dict) and item.get("type"):
+                    self.confounders.append(str(item["type"]))
+            if items:
+                self.analysis_results.append({
+                    "kind": "confounder", "decision_id": decision.decision_id,
+                    "content": list(items),
+                })
+        elif writes == "analysis":
+            self.analysis_results.append({
+                "kind": "analysis", "decision_id": decision.decision_id,
+                "content": p.get("analysis", {}),
+            })
+        elif writes == "theory_revision":
+            tv = p.get("theory_version", {})
+            theory = str(tv.get("theory", "") if isinstance(tv, dict) else tv)
+            if theory:
+                self.theories.append(theory)
+                self.theory_changes.append(theory)
+                self.analysis_results.append({
+                    "kind": "theory_revision", "decision_id": decision.decision_id,
+                    "content": tv,
+                })
+        elif writes == "theory":
             theory = str(p.get("theory") or decision.target_question)
             if theory:
                 self.theories.append(theory)
+                self.theory_changes.append(theory)
+        elif writes == "verification":
+            self.analysis_results.append({
+                "kind": "verification", "decision_id": decision.decision_id,
+                "content": p,
+            })
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "objective_id": self.objective_id,
             "current_question": self.current_question,
-            "hypotheses": self.hypotheses,
-            "theories": self.theories,
+            "hypotheses": self.hypotheses, "theories": self.theories,
             "completed_experiments": self.completed_experiments,
             "counterexamples": self.counterexamples,
-            "confounders": self.confounders,
-            "failures": self.failures,
+            "confounders": self.confounders, "failures": self.failures,
             "decision_history": self.decision_history,
+            "analysis_results": self.analysis_results,
+            "theory_changes": self.theory_changes,
             "turn": self.turn,
         }
 
 
-class ResearchMemory:
-    """Append-only research memory. Both positive and negative evidence kept."""
-
+class LegacyMemoryReader:
+    """Compatibility reader for old simple JSONL memory. NEVER a writer."""
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._records: list[dict[str, Any]] = []
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    self._records.append(json.loads(line))
+                    try:
+                        self._records.append(json.loads(line))
+                    except ValueError:
+                        continue
 
-    def retrieve(self, *, objective_id: str, questions: list[str],
-                 hypotheses: list[str], domain: str = "",
+    def retrieve(self, *, objective_id: str = "", questions: list[str] | None = None,
                  limit: int = 5) -> list[dict[str, Any]]:
-        """Deterministic retrieval: objective/domain first, then token overlap."""
-        terms = set()
-        for q in questions + hypotheses:
-            terms.update(w.lower() for w in q.split() if len(w) > 3)
-        scored: list[tuple[int, dict[str, Any]]] = []
+        qs = questions or []
+        terms = {w.lower() for q in qs for w in q.split() if len(w) > 3}
+        out = []
         for rec in self._records:
             if objective_id and rec.get("objective_id") not in (objective_id, "*"):
                 continue
             text = json.dumps(rec, ensure_ascii=False).lower()
-            score = sum(1 for t in terms if t in text)
-            scored.append((score, rec))
-        scored.sort(key=lambda x: (-x[0], x[1].get("seq", 0)))
-        return [r for _, r in scored[:limit]]
+            if not terms or any(t in text for t in terms):
+                out.append(rec)
+        return out[:limit]
 
-    def update(self, *, decision: ResearchDecision, result: ActionResult,
-               analysis: str, objective_id: str) -> dict[str, Any]:
-        rec = {
-            "seq": len(self._records) + 1,
-            "objective_id": objective_id,
-            "action": decision.selected_action.value,
-            "decision_id": decision.decision_id,
-            "status": result.status,
-            "writes": result.payload.get("writes", ""),
-            "result": result.payload.get("result", {}),
-            "analysis": analysis[:1000],  # audit; never promoted to evidence
-            "qa": [decision.expected_observation, decision.falsification_condition],
-            "evidence_refs": list(decision.evidence_references),
-            "sha256": _sha(result.payload),
-        }
-        self._records.append(rec)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
-        return rec
 
-    def all(self) -> list[dict[str, Any]]:
-        return list(self._records)
+@dataclass
+class EvidenceIssue:
+    evidence_id: str
+    reason: str
+
+
+def resolve_evidence_references(
+    refs: tuple[str, ...] | list[str], *, evidence_dir: Path,
+) -> tuple[list[dict[str, Any]], list[EvidenceIssue]]:
+    """§5.2: verify EACH evidence id. File counts are not resolution."""
+    resolved: list[dict[str, Any]] = []
+    issues: list[EvidenceIssue] = []
+    for ref in refs:
+        ref = str(ref).strip()
+        if not ref:
+            issues.append(EvidenceIssue("", "empty evidence id"))
+            continue
+        candidates = [evidence_dir / f"{ref}.json",
+                      evidence_dir / "artifacts" / f"{ref}.json"]
+        found = next((p for p in candidates if p.exists()), None)
+        if found is None:
+            issues.append(EvidenceIssue(ref, "evidence file does not exist"))
+            continue
+        try:
+            rec = json.loads(found.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            issues.append(EvidenceIssue(ref, f"unparseable: {exc}"))
+            continue
+        expected = rec.get("evidence_sha256")
+        if expected:
+            raw = json.dumps(
+                {k: v for k, v in rec.items() if k != "evidence_sha256"},
+                ensure_ascii=False, sort_keys=True, default=str)
+            actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            if actual != expected:
+                issues.append(EvidenceIssue(ref, "hash mismatch / content overwritten"))
+                continue
+        if not rec.get("decision_id"):
+            issues.append(EvidenceIssue(ref, "no linked decision/experiment"))
+            continue
+        resolved.append(rec)
+    return resolved, issues
 
 
 @dataclass
@@ -158,21 +210,22 @@ class AutonomousResearchResult:
     state: ResearchState
     turns: int
     budget_snapshot: dict[str, float | int]
+    budget_ledger: list[dict[str, Any]]
     evaluation: dict[str, Any]
     evidence_dir: str
     stopped_by_llm: bool
     budget_exhausted: bool
+    unresolved_evidence: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "objective_id": self.objective_id,
-            "state": self.state.to_dict(),
-            "turns": self.turns,
-            "budget_snapshot": self.budget_snapshot,
-            "evaluation": self.evaluation,
+            "objective_id": self.objective_id, "state": self.state.to_dict(),
+            "turns": self.turns, "budget_snapshot": self.budget_snapshot,
+            "budget_ledger": self.budget_ledger, "evaluation": self.evaluation,
             "evidence_dir": self.evidence_dir,
             "stopped_by_llm": self.stopped_by_llm,
             "budget_exhausted": self.budget_exhausted,
+            "unresolved_evidence": self.unresolved_evidence,
         }
 
 
@@ -184,11 +237,6 @@ def run_autonomous_research(
     generate: Callable[[str], str] | None = None,
     workdir: str | Path,
 ) -> AutonomousResearchResult:
-    """Run one autonomous research commission from a natural-language prompt.
-
-    `generate` is injected (real LLM or Mock). `workdir` holds all raw evidence,
-    ledger and memory -- nothing is kept only in memory.
-    """
     options = options or {}
     root = Path(workdir)
     root.mkdir(parents=True, exist_ok=True)
@@ -212,94 +260,192 @@ def run_autonomous_research(
         generate = make_generate()
 
     director = ResearchDirector(generate, ledger_dir=root / "ledger")
-    memory = ResearchMemory(root / "memory.jsonl")
+    memory = ResearchMemoryStore(root / "research_memory.jsonl")
+    legacy = LegacyMemoryReader(root / "memory.jsonl")  # compat read only
     state = ResearchState(objective_id=spec.objective_id)
 
+    from ..director.action_handlers import HandlerContext
     capabilities: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = dict(
         options.get("capabilities", {}))
+    handler_ctx = HandlerContext(
+        artifacts_dir=root / "evidence" / "artifacts",
+        capabilities=capabilities, generate=generate,
+    )
+    evidence_dir = root / "evidence"
+    budget_ledger_path = root / "budget_ledger.jsonl"
+    if budget_ledger_path.exists() and options.get("resume_budget", True):
+        # Restore used budget from persisted ledger; never reset on resume.
+        for line in budget_ledger_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            spec.resource_budget.used_actions = int(row.get("used_actions", 0))
+            spec.resource_budget.used_experiments = int(
+                row.get("used_experiments", 0))
+            spec.resource_budget.used_wall_clock_minutes = float(
+                row.get("used_wall_clock_minutes", 0.0))
+            spec.resource_budget.used_tokens = int(row.get("used_tokens", 0))
+
     runtime = ActionRuntime(
-        capabilities=capabilities,
-        director=director,
-        evidence_dir=root / "evidence",
+        capabilities=capabilities, director=director, evidence_dir=evidence_dir,
         remaining_budget=lambda: spec.resource_budget.remaining(),
         frozen_contract_sha=contract.sha256,
-        resolved_evidence_count=lambda: len(list((root / "evidence").glob("*.json"))),
+        resolved_evidence_count=lambda: len(
+            [r for r in (evidence_dir / "artifacts").glob("*.jsonl")
+             if r.exists()]) + len(list(evidence_dir.glob("*.json"))),
+        handler_context=handler_ctx,
     )
 
     stopped_by_llm = False
     turns = 0
     max_turns = int(options.get("max_turns", 100))
+    budget_ledger: list[dict[str, Any]] = []
+    all_unresolved: list[EvidenceIssue] = []
+    start_time = time.monotonic()
 
     while not spec.resource_budget.exhausted() and turns < max_turns:
-        memories = memory.retrieve(
-            objective_id=spec.objective_id,
-            questions=[state.current_question],
-            hypotheses=state.hypotheses,
-            domain=spec.research_domain,
+        # Unified memory: ResearchMemoryStore is the single source of truth.
+        mem_items = memory.retrieve(
+            domain=spec.research_domain or None,
+            question=state.current_question,
+            theory=" ".join(state.theories),
         )
-        evidence_files = sorted((root / "evidence").glob("*.json"))
-        evidence_excerpts = [p.name for p in evidence_files[-5:]]
+        legacy_items = legacy.retrieve(
+            objective_id=spec.objective_id, questions=[state.current_question])
+        memory_excerpts = tuple(
+            f"{i.entity_kind}:{i.claim[:150]}" for i in mem_items[:5]
+        ) + tuple(str(x.get("action", ""))[:120] for x in legacy_items[:3])
+
+        evidence_files = sorted(evidence_dir.glob("*.json"))
+        evidence_excerpts = tuple(p.stem for p in evidence_files[-5:])
+
+        conflicts = memory.detect_conflicts()
+        evidence_gaps = tuple(
+            i.reason for i in all_unresolved if "does not exist" in i.reason
+        )
 
         ctx = DecisionContext(
             objective_id=spec.objective_id,
             original_prompt=spec.original_prompt,
             current_question=state.current_question,
-            hypotheses=tuple(state.hypotheses),
-            theories=tuple(state.theories),
+            hypotheses=tuple(state.hypotheses), theories=tuple(state.theories),
             completed_experiments=tuple(state.completed_experiments),
             counterexamples=tuple(state.counterexamples),
             confounders=tuple(state.confounders),
             failures=tuple(state.failures),
-            memory_excerpts=tuple(m["result"].get("writes", "") if isinstance(m.get("result"), dict) else "" for m in memories),
-            evidence_excerpts=tuple(evidence_excerpts),
+            memory_excerpts=memory_excerpts,
+            evidence_excerpts=evidence_excerpts,
             available_capabilities=tuple(capabilities),
             remaining_budget=spec.resource_budget.remaining(),
             harness_version=str(options.get("harness_version", "")),
             decision_history=tuple(state.decision_history),
             frozen_contract_sha=contract.sha256,
+            analysis_results=tuple(state.analysis_results[-6:]),
+            theory_changes=tuple(state.theory_changes[-6:]),
+            knowledge_conflicts=tuple(conflicts[:5]),
+            evidence_gaps=evidence_gaps,
         )
         outcome = director.decide(ctx, decision_id=f"dec_{turns:04d}")
         decision = outcome.decision
-        turns += 1
+
+        # Token accounting: the director records call count; estimate tokens
+        # from prompt length when the gateway does not expose usage.
+        turn_start = time.monotonic()
         spec.resource_budget.used_actions += 1
         if decision.selected_action in (ResearchAction.RUN_EXPERIMENT,
                                         ResearchAction.VERIFY_FINDING):
             spec.resource_budget.used_experiments += 1
+        # Real token count comes from the gateway when provided; otherwise a
+        # conservative lower bound from response length is used.
+        estimated_tokens = max(
+            len(outcome.raw_response) // 4,
+            int(options.get("_last_call_tokens", 0)),
+        )
+        spec.resource_budget.used_tokens += estimated_tokens
 
         result = runtime.execute(decision)
-        analysis = (
-            f"action={decision.selected_action.value} status={result.status} "
-            f"expected={decision.expected_observation[:200]}"
-        )
-        memory.update(decision=decision, result=result, analysis=analysis,
-                      objective_id=spec.objective_id)
-        state.apply(result, decision)
+        elapsed_minutes = (time.monotonic() - turn_start) / 60.0
+        spec.resource_budget.used_wall_clock_minutes += elapsed_minutes
 
-        if decision.selected_action is ResearchAction.STOP_RESEARCH and \
-                result.status == "EXECUTED":
+        # Evidence references verified one-by-one; unresolved ones are exposed
+        # to the next decision as gaps, never counted as evidence.
+        resolved, issues = resolve_evidence_references(
+            tuple(decision.evidence_references), evidence_dir=evidence_dir)
+        all_unresolved.extend(issues)
+
+        if result.status == "EXECUTED":
+            writes = result.payload.get("writes", "")
+            kind_map = {
+                "research_question": "ResearchQuestion",
+                "hypothesis": "Hypothesis", "theory": "Theory",
+                "experiment_result": "ExperimentResult",
+                "counterexample": "Evidence", "confounder_analysis": "Evidence",
+                "analysis": "ScientificFinding", "theory_revision": "MemoryRevision",
+                "verification": "Evidence", "citation": "Citation",
+            }
+            entity_kind = kind_map.get(writes, "ResearchMethod")
+            try:
+                memory.add(KnowledgeItem(
+                    item_id=f"{decision.decision_id}_{writes}",
+                    entity_kind=entity_kind,
+                    claim=str(result.payload.get("result", {}).get(
+                        "question") or decision.target_question or writes)[:500],
+                    origin="EXPERIMENT" if result.payload.get("result") else "LLM",
+                    state="PROPOSED",
+                    note=f"action={decision.selected_action.value} "
+                         f"artifact={result.artifact_ref}",
+                ))
+            except ValueError:
+                pass  # invalid provenance for promotion is not silently kept
+
+        state.apply(result, decision)
+        turns += 1
+
+        row = {
+            "turn": turns, "decision_id": decision.decision_id,
+            "action": decision.selected_action.value, "status": result.status,
+            "used_actions": spec.resource_budget.used_actions,
+            "used_experiments": spec.resource_budget.used_experiments,
+            "used_wall_clock_minutes": round(
+                spec.resource_budget.used_wall_clock_minutes, 4),
+            "used_tokens": spec.resource_budget.used_tokens,
+            "compute_units": round(elapsed_minutes, 4),
+            "unresolved_evidence": [i.reason for i in issues],
+        }
+        budget_ledger.append(row)
+        with budget_ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+        if decision.selected_action is ResearchAction.STOP_RESEARCH \
+                and result.status == "EXECUTED":
             stopped_by_llm = True
             break
 
     evaluation = options.get("independent_evaluator")
     if callable(evaluation):
+        # Re-verify the frozen scoreboard at the evaluation entry point.
+        from ..evaluation import assert_frozen_contract
+        assert_frozen_contract(contract, contract.sha256)
         report = evaluation(spec, state, root)
     else:
-        # Default: deterministic evidence completeness report. NOT a scientific
-        # verdict; capability claims stay INCONCLUSIVE until independent review.
         report = {
             "verdict": "INCONCLUSIVE",
             "reason": "independent evaluator not injected; engineering evidence only",
-            "evidence_count": len(list((root / "evidence").glob("*.json"))),
+            "evidence_count": len(list(evidence_dir.glob("*.json"))),
+            "unresolved_evidence": len(all_unresolved),
             "frozen_contract_sha": contract.sha256,
+            "budget_ledger_sha256": _sha(budget_ledger),
         }
 
     return AutonomousResearchResult(
-        objective_id=spec.objective_id,
-        state=state,
-        turns=turns,
+        objective_id=spec.objective_id, state=state, turns=turns,
         budget_snapshot=spec.resource_budget.remaining(),
-        evaluation=report,
-        evidence_dir=str(root / "evidence"),
-        stopped_by_llm=stopped_by_llm,
+        budget_ledger=budget_ledger, evaluation=report,
+        evidence_dir=str(evidence_dir), stopped_by_llm=stopped_by_llm,
         budget_exhausted=spec.resource_budget.exhausted(),
+        unresolved_evidence=[{"evidence_id": i.evidence_id, "reason": i.reason}
+                             for i in all_unresolved],
     )

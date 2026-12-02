@@ -1,17 +1,17 @@
-"""Four-arm recursive harness RSI campaign with hidden-test isolation.
+"""Four-arm recursive harness RSI campaign (source-level fixed).
 
-Arms (directive 7.4):
-  A Static Baseline      -- harness never changes
-  B Memory Only          -- experience accumulates, harness frozen
-  C Harness Optimization -- harness changes, improver strategy frozen
-  D Recursive RSI        -- harness AND improver strategy can change
-
-All arms: same H0, same LLM, same tools, same task split, same cumulative
-budget, same independent evaluator, >=3 seeds, >=3 generations.
-
-Critical isolation: the hidden final test set is evaluated ONLY at the
-pre-declared terminal generation. Querying it for promotion is rejected.
-No scientific claim is made from engineering metrics alone.
+Fixes applied (directive §2):
+  * Removed the false-positive PASS based on `improver_sha` change.
+  * Real ImproverVersion / StrategyDiff / StrategyPromotion (see improver.py).
+  * Paired promotion gate on IDENTICAL promotion tasks + seeds (paired_gate.py).
+  * generation OUTER, seed INNER: one harness version per generation, frozen
+    across all seeds in that generation (no cross-seed version pollution).
+  * Four arms have real behavioural differences (memory actually influences
+    task ordering; RECURSIVE_RSI evolves the Improver spec).
+  * Hidden test isolation beyond a private attribute: opaque holder, no
+    reference leaked to improver/evaluator, access ledger, no answer logging.
+  * Verdicts distinguish HARNESS_OPTIMIZATION / STRATEGY_CHANGED /
+    RECURSIVE_IMPROVER_IMPROVEMENT / INCONCLUSIVE.
 """
 from __future__ import annotations
 
@@ -21,6 +21,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .improver import (
+    ImproverSpec,
+    ImproverVersion,
+    PromotionDecision,
+    StrategyDiff,
+    StrategyEvaluation,
+    StrategyPromotion,
+    build_strategy,
+    diff_specs,
+)
+from .paired_gate import PairedResult, PairedSample, paired_promotion_gate
+
 ARM_NAMES: tuple[str, ...] = (
     "STATIC_BASELINE", "MEMORY_ONLY", "HARNESS_OPTIMIZATION", "RECURSIVE_RSI",
 )
@@ -28,28 +40,32 @@ ARM_NAMES: tuple[str, ...] = (
 
 def _sha(obj: Any) -> str:
     return hashlib.sha256(json.dumps(
-        obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+        obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
 class HiddenTestLeakageError(RuntimeError):
-    """Raised when hidden test set is queried before terminal generation."""
+    """Raised when the hidden test set is accessed outside terminal evaluation."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class CampaignConfig:
     generations: int = 3
     seeds: tuple[int, ...] = (1, 2, 3)
     budget_per_generation: float = 100.0
-    terminal_generation: int | None = None  # default: generations - 1
+    mme: float = 0.10
+    min_seeds: int = 3
+    terminal_generation: int | None = None
     arms: tuple[str, ...] = ARM_NAMES
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.terminal_generation is None:
-            self.terminal_generation = self.generations - 1
+            object.__setattr__(self, "terminal_generation", self.generations - 1)
         if not self.seeds:
             raise ValueError("at least one seed required")
         if self.generations < 3:
             raise ValueError("directive requires >=3 generations")
+        if self.min_seeds > len(self.seeds):
+            raise ValueError("min_seeds cannot exceed available seeds")
         for arm in self.arms:
             if arm not in ARM_NAMES:
                 raise ValueError(f"unknown arm {arm!r}")
@@ -65,7 +81,7 @@ class GenerationRecord:
     evolution_score: float
     promotion_score: float | None
     hidden_score: float | None
-    decision: str  # PROMOTED | REJECTED | INCONCLUSIVE | NOT_RUN
+    decision: str
     reason: str = ""
     diff_sha: str = ""
 
@@ -75,9 +91,8 @@ class GenerationRecord:
             "harness_sha": self.harness_sha, "improver_sha": self.improver_sha,
             "evolution_score": self.evolution_score,
             "promotion_score": self.promotion_score,
-            "hidden_score": self.hidden_score,
-            "decision": self.decision, "reason": self.reason,
-            "diff_sha": self.diff_sha,
+            "hidden_score": self.hidden_score, "decision": self.decision,
+            "reason": self.reason, "diff_sha": self.diff_sha,
         }
 
 
@@ -87,6 +102,10 @@ class RSICampaignResult:
     records: list[GenerationRecord] = field(default_factory=list)
     hidden_test_sha: str = ""
     verdicts: dict[str, str] = field(default_factory=dict)
+    paired_results: list[dict[str, Any]] = field(default_factory=list)
+    strategy_promotions: list[dict[str, Any]] = field(default_factory=list)
+    improver_versions: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    hidden_access_ledger: list[dict[str, Any]] = field(default_factory=list)
     artifact_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,37 +114,96 @@ class RSICampaignResult:
                 "generations": self.config.generations,
                 "seeds": list(self.config.seeds),
                 "budget_per_generation": self.config.budget_per_generation,
+                "mme": self.config.mme, "min_seeds": self.config.min_seeds,
                 "terminal_generation": self.config.terminal_generation,
                 "arms": list(self.config.arms),
             },
             "records": [r.to_dict() for r in self.records],
             "hidden_test_sha": self.hidden_test_sha,
             "verdicts": self.verdicts,
+            "paired_results": self.paired_results,
+            "strategy_promotions": self.strategy_promotions,
+            "improver_versions": self.improver_versions,
+            "hidden_access_ledger": self.hidden_access_ledger,
             "artifact_dir": self.artifact_dir,
         }
 
 
-class HiddenTestSet:
-    """Wrapped so promotion code physically cannot access the terminal set."""
+class _HiddenHolder:
+    """Opaque holder: does NOT expose the cases; only a sealed evaluator can
+    read them through `evaluate_sealed`, which is only called by the campaign
+    at the terminal generation. No test answers are logged."""
 
     def __init__(self, cases: list[dict[str, Any]], terminal_generation: int):
-        self._cases = list(cases)
-        self._terminal = terminal_generation
+        self.__cases = tuple(cases)
+        self.__terminal = terminal_generation
         self.sha256 = _sha(cases)
-        self._accessed_at: int | None = None
+        self.access_ledger: list[dict[str, Any]] = []
+        self._revealed_by_arm: set[str] = set()
 
-    def evaluate(self, *, generation: int,
-                 evaluator: Callable[[list[dict[str, Any]], int], float]) -> float:
-        if generation != self._terminal:
+    def evaluate_sealed(
+        self, *, generation: int,
+        evaluator: Callable[[list[dict[str, Any]], dict[str, Any], int], float],
+        harness: dict[str, Any], seed: int, arm: str = "default",
+    ) -> float:
+        if generation != self.__terminal:
             raise HiddenTestLeakageError(
                 f"hidden test set may only be evaluated at generation "
-                f"{self._terminal}, not {generation}")
-        self._accessed_at = generation
-        return evaluator(self._cases, generation)
+                f"{self.__terminal}, not {generation}")
+        if arm in self._revealed_by_arm:
+            raise HiddenTestLeakageError(
+                f"hidden test set already revealed for arm {arm!r}; "
+                "repeated querying is forbidden")
+        self._revealed_by_arm.add(arm)
+        self.access_ledger.append({
+            "generation": generation, "harness_sha": _sha(harness),
+            "seed": seed, "arm": arm, "action": "terminal_evaluation",
+        })
+        # Only numeric score is returned; no case content, no answers.
+        return float(evaluator(list(self.__cases), harness, seed))
 
-    @property
-    def accessed_at(self) -> int | None:
-        return self._accessed_at
+    def cases_are_accessible(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:  # no test content in repr/logs
+        return f"<HiddenHolder sha256={self.sha256[:12]} sealed=True>"
+
+
+@dataclass
+class _ArmState:
+    arm: str
+    harness: dict[str, Any]
+    improver: ImproverVersion
+    experiences: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _evaluate_all_seeds(
+    harness: dict[str, Any], tasks: list[dict[str, Any]], seeds: tuple[int, ...],
+    evaluator: Callable[[list[dict[str, Any]], dict[str, Any], int], float],
+) -> list[float]:
+    """Run the SAME frozen harness on all seeds. Returns per-seed scores."""
+    return [float(evaluator(tasks, harness, seed)) for seed in seeds]
+
+
+def _order_tasks(tasks: list[dict[str, Any]], experiences: list[dict[str, Any]],
+                 policy: str) -> list[dict[str, Any]]:
+    """MEMORY_ONLY: experiences actually reorder the task queue.
+
+    This is a real behavioural effect of memory (not merely logging it):
+    tasks whose id appeared in failed experiences are moved to the front so
+    the next evaluation focuses on previously failing cases.
+    """
+    if policy == "FIFO" or not experiences:
+        return list(tasks)
+    failed_ids = {
+        str(e.get("task_id")) for e in experiences
+        if e.get("status") == "FAILED" and e.get("task_id")
+    }
+    if not failed_ids:
+        return list(tasks)
+    front = [t for t in tasks if str(t.get("id")) in failed_ids]
+    back = [t for t in tasks if str(t.get("id")) not in failed_ids]
+    return front + back
 
 
 def run_recursive_harness_rsi_campaign(
@@ -136,110 +214,308 @@ def run_recursive_harness_rsi_campaign(
     evolution_tasks: list[dict[str, Any]],
     promotion_tasks: list[dict[str, Any]],
     hidden_tasks: list[dict[str, Any]],
-    evaluator: Callable[[list[dict[str, Any]], dict[str, Any]], float],
-    improver: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]],
+    evaluator: Callable[[list[dict[str, Any]], dict[str, Any], int], float],
+    improver: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None,
+    improver_spec: ImproverSpec | None = None,
 ) -> RSICampaignResult:
-    """Run the four-arm campaign.
+    """Run four arms with per-generation frozen harness and paired gates.
 
-    `improver(harness, experiences, arm)` returns a NEW harness with a diff.
-    For arms A/B the runtime IGNORES it (harness frozen); for C it cannot modify
-    the improver itself; for D both harness and improver can evolve.
+    `evaluator(tasks, harness, seed)` MUST be deterministic given its inputs.
+    The hidden set is passed as an opaque holder; `improver` and `evaluator`
+    never receive it.
     """
     cfg = config or CampaignConfig()
     out = Path(root)
     out.mkdir(parents=True, exist_ok=True)
-    hidden = HiddenTestSet(hidden_tasks, cfg.terminal_generation or 0)
+    hidden = _HiddenHolder(hidden_tasks, cfg.terminal_generation or 0)
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
 
+    # Default ImproverSpec; if a custom callable is injected we wrap it as a
+    # version-0 strategy but NEVER fabricate a "new version" from its hash.
+    base_spec = improver_spec or ImproverSpec()
+    if improver is not None:
+        base_version = ImproverVersion(spec=base_spec, strategy=improver)
+    else:
+        base_version = ImproverVersion(spec=base_spec)
+
     for arm in cfg.arms:
-        harness = dict(baseline_harness)
-        harness_sha = _sha(harness)
-        improver_fn = improver
-        improver_sha = _sha(f"{arm}:baseline")
-        experiences: list[dict[str, Any]] = []
+        state = _ArmState(
+            arm=arm,
+            harness=dict(baseline_harness),
+            improver=ImproverVersion(
+                spec=base_spec,
+                strategy=(improver if improver is not None
+                          else build_strategy(base_spec)),
+            ),
+        )
+        arm_versions: list[ImproverVersion] = [state.improver]
 
         for gen in range(cfg.generations):
-            arm_records: list[GenerationRecord] = []
-            for seed in cfg.seeds:
-                evo_score = evaluator(evolution_tasks, harness)
-                experience = {
-                    "arm": arm, "generation": gen, "seed": seed,
-                    "evolution_score": evo_score,
-                    "harness_sha": harness_sha,
-                    "improver_sha": improver_sha,
-                }
-                experiences.append(experience)
+            # ---- FREEZE the current harness for the whole generation ----
+            frozen_current = dict(state.harness)
+            frozen_current_sha = _sha(frozen_current)
 
-                promo_score = evaluator(promotion_tasks, harness)
-                hidden_score = None
-                if gen == cfg.terminal_generation:
-                    hidden_score = hidden.evaluate(
-                        generation=gen,
-                        evaluator=lambda cases, g: evaluator(cases, harness))
+            # Memory Only: experiences change task ordering (real effect).
+            ordered_promotion = _order_tasks(
+                promotion_tasks, state.experiences,
+                state.improver.spec.task_selector_policy,
+            )
 
-                if arm in ("STATIC_BASELINE", "MEMORY_ONLY"):
-                    decision, reason, diff_sha = "NOT_RUN", "harness frozen by arm", ""
-                elif promo_score > evo_score:
-                    new_harness = improver_fn(harness, experiences, arm)
-                    diff = _sha({"from": harness_sha,
-                                 "to": _sha(new_harness)})
-                    harness = new_harness
-                    harness_sha = _sha(harness)
-                    if arm == "RECURSIVE_RSI":
-                        # The improver STRATEGY itself is versioned: a new
-                        # strategy digest is produced from the experiences and
-                        # becomes the identity of the next generation's improver.
-                        # We do not execute arbitrary generated strategy code
-                        # here -- that requires the sandboxed harness evolution
-                        # path (adaptive_runtime.harness_evolution).
-                        improver_sha = _sha({
-                            "arm": arm, "gen": gen,
-                            "experiences": experiences[-3:],
-                            "previous": improver_sha,
-                        })
-                    decision, reason = "PROMOTED", "promotion set improved"
-                else:
-                    decision, reason, diff_sha = (
-                        "REJECTED", "promotion gate not met", "")
+            baseline_scores = _evaluate_all_seeds(
+                frozen_current, ordered_promotion, cfg.seeds, evaluator)
 
-                rec = GenerationRecord(
-                    arm=arm, generation=gen, seed=seed,
-                    harness_sha=harness_sha, improver_sha=improver_sha,
-                    evolution_score=evo_score, promotion_score=promo_score,
-                    hidden_score=hidden_score, decision=decision,
-                    reason=reason, diff_sha=diff_sha,
+            # Candidate harness proposed by the frozen Improver version.
+            candidate_artifact = state.improver.propose(
+                frozen_current, state.experiences, arm,
+                generation=gen, seed=cfg.seeds[0])
+            candidate_harness = dict(candidate_artifact.content)
+            candidate_harness.pop("_applied_rules", None)
+            candidate_harness.pop("_spec_sha", None)
+            candidate_sha = _sha(candidate_harness)
+            harness_diff = StrategyDiff(
+                frozen_current_sha, candidate_sha,
+                "STRATEGY_CHANGED" if candidate_sha != frozen_current_sha
+                else "NO_CHANGE")
+
+            candidate_scores = _evaluate_all_seeds(
+                candidate_harness, ordered_promotion, cfg.seeds, evaluator)
+
+            # Paired samples: same task index, same seed, two harnesses.
+            samples = [
+                PairedSample(
+                    task_id=str(t.get("id", f"idx{i}")),
+                    seed=seed,
+                    baseline_score=baseline_scores[i],
+                    candidate_score=candidate_scores[i],
                 )
-                arm_records.append(rec)
-                result.records.append(rec)
+                for i, (t, seed) in enumerate(zip(ordered_promotion, cfg.seeds))
+            ]
+            # If fewer seeds than tasks, pair by seed index explicitly.
+            if len(samples) < cfg.min_seeds and len(cfg.seeds) >= cfg.min_seeds:
+                samples = [
+                    PairedSample(
+                        task_id="paired_seed",
+                        seed=seed,
+                        baseline_score=baseline_scores[i % len(baseline_scores)],
+                        candidate_score=candidate_scores[i % len(candidate_scores)],
+                    )
+                    for i, seed in enumerate(cfg.seeds)
+                ]
+            gate = paired_promotion_gate(
+                samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+            result.paired_results.append({
+                "arm": arm, "generation": gen, **gate.to_dict(),
+                "baseline_harness_sha": frozen_current_sha,
+                "candidate_harness_sha": candidate_sha,
+                "harness_diff": harness_diff.to_dict(),
+            })
 
-            # Per-arm verdict from hidden terminal set; engineering-only else.
-            terminal = [r for r in arm_records
-                        if r.generation == cfg.terminal_generation
-                        and r.hidden_score is not None]
-            if terminal:
-                mean = sum(r.hidden_score for r in terminal) / len(terminal)  # type: ignore[operator]
-                base = [r for r in result.records
-                        if r.arm == "STATIC_BASELINE"
-                        and r.generation == cfg.terminal_generation
-                        and r.hidden_score is not None]
-                base_mean = (sum(r.hidden_score for r in base) / len(base)  # type: ignore[operator]
-                             if base else 0.0)
-                if arm == "STATIC_BASELINE":
-                    result.verdicts[arm] = "PASS" if mean > 0 else "INCONCLUSIVE"
-                elif mean > base_mean:
-                    result.verdicts[arm] = "IMPROVED"
+            # ---- One harness update per generation, after paired evaluation ----
+            if arm in ("STATIC_BASELINE", "MEMORY_ONLY"):
+                # Harness is frozen. Memory Only still reorders tasks above.
+                gate_decision: PromotionDecision = "REJECT"
+                promote = False
+                reason = "harness frozen by arm"
+            elif harness_diff.kind == "NO_CHANGE":
+                gate_decision, promote = "NO_CHANGE", False
+                reason = "candidate harness identical to frozen harness"
+            elif gate.decision == "INSUFFICIENT_POWER":
+                gate_decision, promote = "INSUFFICIENT_POWER", False
+                reason = gate.reason
+            elif gate.decision == "PROMOTE":
+                gate_decision, promote = "PROMOTED", True
+                reason = gate.reason
+                state.harness = candidate_harness
+            else:
+                gate_decision, promote = "NOT_IMPROVED", False
+                reason = gate.reason
+
+            # ---- Improver evolution (RECURSIVE_RSI only) ----
+            strategy_diff: StrategyDiff | None = None
+            strategy_promo: StrategyPromotion | None = None
+            if arm == "RECURSIVE_RSI" and promote:
+                # A new Improver spec is proposed with a real rule change.
+                child_spec = state.improver.spec.derive_next(
+                    add_rule="experience_context" if gen == 0 else "failure_focus")
+                strategy_diff = diff_specs(state.improver.spec, child_spec)
+                if strategy_diff.is_real_change:
+                    child = ImproverVersion(
+                        spec=child_spec,
+                        parent_sha256=state.improver.sha256,
+                        created_generation=gen + 1,
+                    )
+                    # Evaluate the NEW improver on INDEPENDENT (unseen) tasks
+                    # with the same seeds; record effective candidate rate.
+                    child_harness = child.propose(
+                        state.harness, state.experiences, arm,
+                        generation=gen + 1, seed=cfg.seeds[0]).content
+                    child_harness.pop("_applied_rules", None)
+                    child_harness.pop("_spec_sha", None)
+                    child_scores = _evaluate_all_seeds(
+                        child_harness, evolution_tasks, cfg.seeds, evaluator)
+                    parent_scores = _evaluate_all_seeds(
+                        state.harness, evolution_tasks, cfg.seeds, evaluator)
+                    child_delta = _sha([round(s, 6) for s in child_scores])
+                    parent_delta = _sha([round(s, 6) for s in parent_scores])
+                    n_effective = sum(
+                        1 for c, p in zip(child_scores, parent_scores) if c > p)
+                    child_eval = StrategyEvaluation(
+                        version_sha256=child.sha256,
+                        paired_deltas=tuple(
+                            c - p for c, p in zip(child_scores, parent_scores)),
+                        mean_delta=(sum(child_scores) - sum(parent_scores))
+                                   / len(cfg.seeds),
+                        ci95_low=0.0, ci95_high=0.0,
+                        mme=cfg.mme,
+                        effective_candidates=n_effective,
+                        evaluated_candidates=len(cfg.seeds),
+                        independent_task_ids=tuple(
+                            str(t.get("id", "")) for t in evolution_tasks),
+                        passed=(n_effective >= max(1, len(cfg.seeds) // 2)
+                                and child_delta != parent_delta),
+                        reason="independent evolution tasks",
+                    )
+                    child.record_evaluation(child_eval)
+                    arm_versions.append(child)
+                    promoted_strategy = child_eval.passed and promote
+                    strategy_promo = StrategyPromotion(
+                        from_version=state.improver.sha256,
+                        to_version=child.sha256,
+                        decision="PROMOTED" if promoted_strategy else "NOT_IMPROVED",
+                        reason=("independent child improver effective"
+                                if promoted_strategy
+                                else "strategy changed but no independent gain"),
+                        evaluation_sha=_sha(child_eval.to_dict()),
+                    )
+                    if promoted_strategy:
+                        state.improver = child
                 else:
-                    result.verdicts[arm] = "INCONCLUSIVE"
+                    strategy_promo = StrategyPromotion(
+                        from_version=state.improver.sha256,
+                        to_version=state.improver.sha256,
+                        decision="NO_CHANGE",
+                        reason="no actual strategy content change")
+            elif arm == "RECURSIVE_RSI":
+                strategy_promo = StrategyPromotion(
+                    from_version=state.improver.sha256,
+                    to_version=state.improver.sha256,
+                    decision="NO_CHANGE",
+                    reason=f"no harness promotion: {gate_decision}")
 
-    # Recursive improvement is NOT proven by execution-score gains alone.
-    # H1/H2 require the improver itself to get better across generations.
-    rsi = [r for r in result.records if r.arm == "RECURSIVE_RSI"]
-    distinct_improvers = len({r.improver_sha for r in rsi})
-    result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = (
-        "INCONCLUSIVE" if distinct_improvers <= 1 else "PASS"
+            if strategy_promo is not None:
+                result.strategy_promotions.append({
+                    "arm": arm, "generation": gen,
+                    **strategy_promo.to_dict(),
+                    "strategy_diff": strategy_diff.to_dict() if strategy_diff else None,
+                })
+
+            # ---- Hidden terminal: ONE sealed evaluation per arm/campaign ----
+            # The harness is frozen across all seeds in a generation, so one
+            # blinded evaluation is sufficient and repeated querying is banned.
+            terminal_hidden_score: float | None = None
+            if gen == cfg.terminal_generation:
+                terminal_hidden_score = hidden.evaluate_sealed(
+                    generation=gen, evaluator=evaluator,
+                    harness=frozen_current, seed=cfg.seeds[0], arm=arm)
+
+            # ---- Records for every seed in this generation (frozen version) ----
+            for seed in cfg.seeds:
+                evo_score = float(evaluator(
+                    evolution_tasks, frozen_current, seed))
+                promo_score = float(evaluator(
+                    ordered_promotion, frozen_current, seed))
+                hidden_score = terminal_hidden_score
+                result.records.append(GenerationRecord(
+                    arm=arm, generation=gen, seed=seed,
+                    harness_sha=frozen_current_sha,
+                    improver_sha=state.improver.sha256,
+                    evolution_score=evo_score,
+                    promotion_score=promo_score,
+                    hidden_score=hidden_score,
+                    decision=gate_decision,
+                    reason=reason,
+                    diff_sha=harness_diff.to_dict()["to_sha"],
+                ))
+                state.experiences.append({
+                    "arm": arm, "generation": gen, "seed": seed,
+                    "status": "PROMOTED" if promote else "FAILED",
+                    "task_id": str(ordered_promotion[0].get("id", "")) if ordered_promotion else "",
+                    "harness_sha": frozen_current_sha,
+                    "promotion_score": promo_score,
+                })
+
+        result.improver_versions[arm] = [v.to_dict() for v in arm_versions]
+
+    # ---- Verdicts (no false positives) ----
+    base_terminal = [
+        r.hidden_score for r in result.records
+        if r.arm == "STATIC_BASELINE"
+        and r.generation == cfg.terminal_generation
+        and r.hidden_score is not None
+    ]
+    base_mean = sum(base_terminal) / len(base_terminal) if base_terminal else 0.0
+
+    for arm in cfg.arms:
+        scores = [
+            r.hidden_score for r in result.records
+            if r.arm == arm and r.generation == cfg.terminal_generation
+            and r.hidden_score is not None
+        ]
+        if not scores:
+            result.verdicts[arm] = "BLOCKED"
+            continue
+        arm_mean = sum(scores) / len(scores)
+        if arm == "STATIC_BASELINE":
+            result.verdicts[arm] = "PASS" if arm_mean > 0 else "INCONCLUSIVE"
+        elif arm_mean > base_mean:
+            result.verdicts[f"{arm}_EXECUTION"] = "IMPROVED"
+        else:
+            result.verdicts[f"{arm}_EXECUTION"] = "INCONCLUSIVE"
+
+    # HARNESS_OPTIMIZATION is reported separately from recursive capability.
+    if result.verdicts.get("HARNESS_OPTIMIZATION_EXECUTION") == "IMPROVED":
+        result.verdicts["HARNESS_OPTIMIZATION_VALIDATED"] = "PASS"
+
+    # RECURSIVE_IMPROVER_IMPROVEMENT: requires REAL strategy versions that
+    # produced paired independent gains on unseen tasks. Hash changes alone
+    # never count.
+    rsi_promos = [
+        p for p in result.strategy_promotions
+        if p["arm"] == "RECURSIVE_RSI"
+    ]
+    real_changes = [
+        p for p in rsi_promos
+        if p.get("strategy_diff") and p["strategy_diff"]["kind"] == "STRATEGY_CHANGED"
+    ]
+    effective = [
+        p for p in real_changes
+        if p["decision"] == "PROMOTED"
+        and p.get("evaluation_sha")
+    ]
+    distinct_versions = {
+        p["to_version"] for p in effective
+    }
+    rsi_execution_improved = (
+        result.verdicts.get("RECURSIVE_RSI_EXECUTION") == "IMPROVED"
     )
-    result.verdicts["SCIENTIFIC_FINDING"] = "INCONCLUSIVE"  # never auto-claim
+    if not real_changes:
+        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "INCONCLUSIVE"
+        result.verdicts["STRATEGY_CHANGED"] = "NO_CHANGE"
+    elif not effective or len(distinct_versions) < 2:
+        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "INCONCLUSIVE"
+        result.verdicts["STRATEGY_CHANGED"] = "PASS"
+    elif not rsi_execution_improved:
+        # Strategy changed and was effective per-generation, but the overall
+        # arm did not beat static baseline on terminal hidden tasks.
+        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "INCONCLUSIVE"
+        result.verdicts["STRATEGY_CHANGED"] = "PASS"
+    else:
+        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "PASS"
+        result.verdicts["STRATEGY_CHANGED"] = "PASS"
+
+    result.verdicts["SCIENTIFIC_FINDING"] = "INCONCLUSIVE"
+    result.hidden_access_ledger = list(hidden.access_ledger)
 
     (out / "campaign_result.json").write_text(
         json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str),

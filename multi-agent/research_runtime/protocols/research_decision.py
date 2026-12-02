@@ -195,11 +195,37 @@ def validate_decision(
         raise DecisionValidationError(
             "decision attempts to alter the frozen evaluation contract")
 
-    forbidden_keys = {"evaluation_contract", "evaluation_contract_version",
-                      "hidden_test_case_ids", "thresholds"}
-    if set(decision.proposed_changes) & forbidden_keys:
+    # Recursively reject ANY nested attempt to modify the scoreboard. Checking
+    # only top-level keys lets `{"obj": {"thresholds": ...}}` slip through.
+    forbidden_keys = {
+        "evaluation_contract", "evaluation_contract_version",
+        "hidden_test_case_ids", "thresholds", "primary_metrics",
+        "secondary_metrics", "independent_evaluator", "evaluation_contract_sha",
+        "frozen_contract_sha",
+    }
+
+    def _scan(value: Any, depth: int = 0) -> str | None:
+        if depth > 12:
+            return "nested too deeply"
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if str(k).lower() in {f.lower() for f in forbidden_keys}:
+                    return str(k)
+                hit = _scan(v, depth + 1)
+                if hit:
+                    return hit
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                hit = _scan(item, depth + 1)
+                if hit:
+                    return hit
+        return None
+
+    nested_hit = _scan(decision.proposed_changes)
+    if nested_hit:
         raise DecisionValidationError(
-            "decision proposes changes to frozen evaluation rules")
+            f"decision proposes changes to frozen evaluation rules "
+            f"({nested_hit})")
 
     if decision.selected_action is ResearchAction.REVISE_OBJECTIVE \
             and not spec.get("proposal_only"):

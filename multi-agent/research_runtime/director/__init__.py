@@ -12,9 +12,15 @@ from .research_director import (
     parse_decision,
 )
 from .action_runtime import ActionResult, ActionRuntime
+from .action_handlers import (
+    DEFAULT_HANDLERS,
+    ActionUnavailableError,
+    HandlerContext,
+)
 
 __all__ = [
     "ResearchDirector", "DecisionContext", "DirectorOutcome",
     "parse_decision", "MockGenerate",
     "ActionRuntime", "ActionResult",
+    "DEFAULT_HANDLERS", "ActionUnavailableError", "HandlerContext",
 ]

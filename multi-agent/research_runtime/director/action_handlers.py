@@ -1,0 +1,342 @@
+"""Real handlers for all 16 research actions.
+
+Directive §3: no action may be recorded EXECUTED without actually executing.
+Every handler here either produces a concrete persisted artifact (returned as
+payload with `artifact_path`) or raises ActionUnavailableError. There is NO
+generic fallback payload and no "writes=..."-only success.
+
+Handlers are engine-agnostic: the caller injects capabilities (llm, engine,
+literature, harness, experiment_design) and an append-only artifact store.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from ..protocols.research_decision import ResearchAction
+
+
+class ActionUnavailableError(RuntimeError):
+    """Raised when an action cannot genuinely execute -> ACTION_UNAVAILABLE."""
+
+
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+class ArtifactStore:
+    """Append-only store for ONE entity kind. Each write is a real artifact."""
+
+    def __init__(self, root: str | Path, entity_kind: str):
+        self.path = Path(root) / f"{entity_kind.lower()}.jsonl"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def append(self, record: dict[str, Any]) -> dict[str, Any]:
+        rec = dict(record)
+        rec["sha256"] = _sha(rec)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                                default=str) + "\n")
+        return {"artifact_path": str(self.path), "artifact_sha256": rec["sha256"],
+                **rec}
+
+
+class HandlerContext:
+    """Injected dependencies shared by all handlers."""
+
+    def __init__(
+        self,
+        *,
+        artifacts_dir: str | Path,
+        capabilities: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
+        generate: Callable[[str], str] | None = None,
+        theory_registry_path: str | Path | None = None,
+    ):
+        self.root = Path(artifacts_dir)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.capabilities = dict(capabilities)
+        self.generate = generate
+        self.theory_registry_path = theory_registry_path or self.root / "theory_versions.jsonl"
+
+    def store(self, kind: str) -> ArtifactStore:
+        return ArtifactStore(self.root, kind)
+
+    def require(self, name: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        fn = self.capabilities.get(name)
+        if fn is None:
+            raise ActionUnavailableError(
+                f"capability {name!r} not registered; action cannot execute")
+        return fn
+
+    def llm_json(self, task: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.generate is None:
+            raise ActionUnavailableError("no LLM generator; action cannot execute")
+        raw = self.generate(json.dumps({"task": task, **payload},
+                                       ensure_ascii=False, sort_keys=True))
+        try:
+            d = json.loads(raw)
+            return d if isinstance(d, dict) else {}
+        except (ValueError, TypeError) as exc:
+            raise ActionUnavailableError(f"LLM output not valid JSON: {exc}") from exc
+
+
+def _base(decision: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "decision_id": decision.get("decision_id", ""),
+        "target_question": decision.get("target_question", ""),
+        "evidence_refs": list(decision.get("evidence_references", ()) or ()),
+        "memory_refs": list(decision.get("memory_references", ()) or ()),
+        "falsification_condition": decision.get("falsification_condition", ""),
+        "expected_observation": decision.get("expected_observation", ""),
+    }
+
+
+def _require_text(decision: dict[str, Any], field: str, action: str) -> str:
+    value = str(decision.get(field, "") or "").strip()
+    if not value:
+        raise ActionUnavailableError(
+            f"{action} requires non-empty {field}; cannot record a real artifact")
+    return value
+
+
+def handler_discover_question(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    q = _require_text(d, "target_question", "DISCOVER_QUESTION")
+    return ctx.store("ResearchQuestion").append({
+        **_base(d), "question": q, "entity_kind": "ResearchQuestion",
+    })
+
+
+def handler_review_literature(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("literature")
+    out = fn(d)
+    citations = out.get("citations") if isinstance(out, dict) else None
+    if not citations:
+        raise ActionUnavailableError(
+            "literature handler returned no citations; not recording success")
+    return ctx.store("Citation").append({
+        **_base(d), "citations": citations, "entity_kind": "Citation",
+        "query": str(out.get("query", "")),
+    })
+
+
+def handler_form_hypothesis(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    h = _require_text(d, "target_question", "FORM_HYPOTHESIS")
+    falsification = str(d.get("falsification_condition", "") or "").strip()
+    if not falsification:
+        raise ActionUnavailableError(
+            "FORM_HYPOTHESIS requires falsification_condition; "
+            "an unfalsifiable claim is not a hypothesis")
+    return ctx.store("Hypothesis").append({
+        **_base(d), "hypothesis": h, "falsifiable": True,
+        "entity_kind": "Hypothesis",
+    })
+
+
+def handler_form_competing_theories(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    theories = d.get("proposed_changes", {}).get("theories")
+    if not isinstance(theories, list) or len(theories) < 2:
+        raise ActionUnavailableError(
+            "FORM_COMPETING_THEORIES requires >=2 theories with distinct predictions")
+    predictions = [t.get("prediction") if isinstance(t, dict) else None
+                   for t in theories]
+    if any(not p for p in predictions) or len(set(map(str, predictions))) < 2:
+        raise ActionUnavailableError(
+            "competing theories must specify DIFFERENT predictions")
+    return ctx.store("Theory").append({
+        **_base(d), "theories": theories, "entity_kind": "Theory",
+    })
+
+
+def handler_design_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("experiment_design")
+    out = fn(d)
+    if not isinstance(out, dict) or not out.get("experiment_spec"):
+        raise ActionUnavailableError(
+            "experiment_design handler returned no ExperimentSpec")
+    return ctx.store("ExperimentPlan").append({
+        **_base(d), "experiment_spec": out["experiment_spec"],
+        "entity_kind": "ExperimentPlan",
+    })
+
+
+def handler_run_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("engine")
+    out = fn(d)
+    if not isinstance(out, dict) or "metrics" not in out:
+        raise ActionUnavailableError(
+            "engine handler returned no metrics; not recording experiment success")
+    return ctx.store("ExperimentResult").append({
+        **_base(d), "metrics": out["metrics"], "run_id": out.get("run_id", ""),
+        "entity_kind": "ExperimentResult",
+    })
+
+
+def handler_analyze_results(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("analysis")
+    out = fn(d)
+    required = ("summary", "supported", "limitations")
+    if not isinstance(out, dict) or any(k not in out for k in required):
+        raise ActionUnavailableError(
+            "analysis handler must return summary/supported/limitations; "
+            "a prose string is not a structured analysis")
+    return ctx.store("Analysis").append({
+        **_base(d), "analysis": out, "entity_kind": "Analysis",
+    })
+
+
+def handler_search_counterexample(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    from ..analysis import generate_counterexample
+    if ctx.generate is None:
+        raise ActionUnavailableError("no LLM generator for counterexample")
+    claim = _require_text(d, "target_question", "SEARCH_COUNTEREXAMPLE")
+    c = generate_counterexample(
+        claim=claim, evidence=tuple(d.get("evidence_references", ()) or ()),
+        generate=ctx.generate,
+    )
+    if c is None:
+        raise ActionUnavailableError(
+            "no executable counterexample produced; INVALID_EXPERIMENT")
+    return ctx.store("Counterexample").append({
+        **_base(d), "counterexample": c.to_dict(), "entity_kind": "Counterexample",
+    })
+
+
+def handler_analyze_confounders(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    from ..analysis import analyze_confounders
+    if ctx.generate is None:
+        raise ActionUnavailableError("no LLM generator for confounder analysis")
+    plan = _require_text(d, "target_question", "ANALYZE_CONFOUNDERS")
+    items = analyze_confounders(experiment_plan=plan, generate=ctx.generate)
+    if not items:
+        raise ActionUnavailableError(
+            "no confounders identified with executable remedies")
+    missing = [i for i in items if not i.get("remedy_experiment")]
+    if missing:
+        raise ActionUnavailableError(
+            f"{len(missing)} confounders lack executable control experiments")
+    return ctx.store("ConfounderAnalysis").append({
+        **_base(d), "confounders": items, "entity_kind": "ConfounderAnalysis",
+    })
+
+
+def handler_revise_theory(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    from ..analysis import TheoryRegistry, generate_counterexample, revise_theory
+    if ctx.generate is None:
+        raise ActionUnavailableError("no LLM generator for theory revision")
+    reg = TheoryRegistry(ctx.theory_registry_path)
+    claim = _require_text(d, "target_question", "REVISE_THEORY")
+    c = generate_counterexample(
+        claim=claim, evidence=tuple(d.get("evidence_references", ()) or ()),
+        generate=ctx.generate,
+    )
+    if c is None:
+        raise ActionUnavailableError(
+            "theory revision requires a real counterexample; none produced")
+    v = revise_theory(registry=reg, counterexample=c, generate=ctx.generate)
+    if v is None:
+        raise ActionUnavailableError("LLM produced no valid theory revision")
+    return ctx.store("TheoryRevision").append({
+        **_base(d), "theory_version": v.to_dict(),
+        "entity_kind": "TheoryRevision",
+    })
+
+
+def handler_discover_new_theory(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    out = ctx.llm_json("discover_new_theory", {
+        "question": d.get("target_question", ""),
+        "evidence_refs": d.get("evidence_references", ()),
+    })
+    theory = str(out.get("new_theory", "") or "").strip()
+    prediction = str(out.get("distinct_prediction", "") or "").strip()
+    if not theory or not prediction:
+        raise ActionUnavailableError(
+            "new theory requires theory text and a distinct falsifiable prediction")
+    return ctx.store("Theory").append({
+        **_base(d), "theory": theory, "distinct_prediction": prediction,
+        "entity_kind": "Theory",
+    })
+
+
+def handler_verify_finding(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("engine")
+    out = fn(d)
+    if not isinstance(out, dict) or "metrics" not in out:
+        raise ActionUnavailableError("verification engine returned no metrics")
+    if not out.get("independent", False):
+        raise ActionUnavailableError(
+            "verification must use an independent evaluator; not recording")
+    return ctx.store("Verification").append({
+        **_base(d), "metrics": out["metrics"], "independent": True,
+        "entity_kind": "Verification",
+    })
+
+
+def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("target_engine")
+    changes = d.get("proposed_changes", {})
+    target = str(changes.get("target_domain", "") or "").strip()
+    if not target:
+        raise ActionUnavailableError("TRANSFER requires target_domain")
+    out = fn(d)
+    if not isinstance(out, dict) or "metrics" not in out:
+        raise ActionUnavailableError("target-domain engine returned no metrics")
+    return ctx.store("TransferResult").append({
+        **_base(d), "target_domain": target, "metrics": out["metrics"],
+        "entity_kind": "TransferResult",
+    })
+
+
+def handler_improve_research_method(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    fn = ctx.require("harness")
+    out = fn(d)
+    if not isinstance(out, dict) or not out.get("candidate_sha256"):
+        raise ActionUnavailableError(
+            "harness improver returned no versioned candidate")
+    return ctx.store("HarnessCandidate").append({
+        **_base(d), "candidate_sha256": out["candidate_sha256"],
+        "entity_kind": "HarnessCandidate",
+    })
+
+
+def handler_revise_objective(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    new_prompt = str(d.get("proposed_changes", {}).get("new_prompt", "") or "").strip()
+    if not new_prompt:
+        raise ActionUnavailableError(
+            "REVISE_OBJECTIVE requires proposed new_prompt (proposal only)")
+    return ctx.store("ObjectiveRevisionProposal").append({
+        **_base(d), "original_prompt": str(d.get("original_prompt", "")),
+        "new_prompt": new_prompt,
+        "status": "PROPOSED",  # never auto-accepted
+        "entity_kind": "ObjectiveRevisionProposal",
+    })
+
+
+def handler_stop_research(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
+    reason = _require_text(d, "reasoning", "STOP_RESEARCH")
+    return ctx.store("StopDecision").append({
+        **_base(d), "stop_reason": reason, "remaining_budget": d.get("remaining_budget", {}),
+        "entity_kind": "StopDecision",
+    })
+
+
+DEFAULT_HANDLERS: dict[ResearchAction, Callable[[HandlerContext, dict[str, Any]], dict[str, Any]]] = {
+    ResearchAction.DISCOVER_QUESTION: handler_discover_question,
+    ResearchAction.REVIEW_LITERATURE: handler_review_literature,
+    ResearchAction.FORM_HYPOTHESIS: handler_form_hypothesis,
+    ResearchAction.FORM_COMPETING_THEORIES: handler_form_competing_theories,
+    ResearchAction.DESIGN_EXPERIMENT: handler_design_experiment,
+    ResearchAction.RUN_EXPERIMENT: handler_run_experiment,
+    ResearchAction.ANALYZE_RESULTS: handler_analyze_results,
+    ResearchAction.SEARCH_COUNTEREXAMPLE: handler_search_counterexample,
+    ResearchAction.ANALYZE_CONFOUNDERS: handler_analyze_confounders,
+    ResearchAction.REVISE_THEORY: handler_revise_theory,
+    ResearchAction.DISCOVER_NEW_THEORY: handler_discover_new_theory,
+    ResearchAction.VERIFY_FINDING: handler_verify_finding,
+    ResearchAction.TRANSFER_TO_NEW_DOMAIN: handler_transfer_to_new_domain,
+    ResearchAction.IMPROVE_RESEARCH_METHOD: handler_improve_research_method,
+    ResearchAction.REVISE_OBJECTIVE: handler_revise_objective,
+    ResearchAction.STOP_RESEARCH: handler_stop_research,
+}

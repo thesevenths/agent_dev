@@ -15,6 +15,27 @@ from typing import Any, Literal
 
 Verdict = Literal["PASS", "FAIL", "INCONCLUSIVE", "BLOCKED"]
 
+
+class ContractViolationError(RuntimeError):
+    """Raised when an evaluation runs against a changed frozen contract."""
+
+
+def assert_frozen_contract(contract: Any, expected_sha: str) -> None:
+    """Re-verify the scoreboard identity at EVERY evaluation entry point.
+
+    The contract is immutable by construction, but the caller must also prove
+    it is the same contract the commission froze -- otherwise a different
+    contract object could be swapped in.
+    """
+    actual = getattr(contract, "sha256", None)
+    if actual is None:
+        actual = hashlib.sha256(json.dumps(
+            contract.model_dump() if hasattr(contract, "model_dump") else contract,
+            sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    if str(actual) != str(expected_sha):
+        raise ContractViolationError(
+            f"evaluation contract changed: expected {expected_sha}, got {actual}")
+
 CAPABILITY_CLAIMS: tuple[str, ...] = (
     "ENGINEERING_COMPLETE",
     "RESEARCH_WORKFLOW_OPERATIONAL",

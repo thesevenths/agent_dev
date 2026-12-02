@@ -63,6 +63,12 @@ class DecisionContext:
     harness_version: str = ""
     decision_history: tuple[str, ...] = ()
     frozen_contract_sha: str = ""
+    # Structured Scientific Analysis results from prior turns (directive §3.3).
+    # NOT prose strings -- the Director must see real analysis artifacts.
+    analysis_results: tuple[dict[str, Any], ...] = ()
+    theory_changes: tuple[str, ...] = ()
+    knowledge_conflicts: tuple[dict[str, Any], ...] = ()
+    evidence_gaps: tuple[str, ...] = ()
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -82,6 +88,10 @@ class DecisionContext:
             "harness_version": self.harness_version,
             "recent_decisions": list(self.decision_history[-8:]),
             "frozen_evaluation_contract_sha": self.frozen_contract_sha,
+            "scientific_analysis": [dict(x) for x in self.analysis_results],
+            "theory_changes": list(self.theory_changes),
+            "knowledge_conflicts": [dict(x) for x in self.knowledge_conflicts],
+            "evidence_gaps": list(self.evidence_gaps),
         }
 
 

@@ -21,10 +21,11 @@ from .model_spec import (
     validate_architecture,
     validate_proposal_strict,
 )
+from .model_execution import ModelExecutionResult, execute_model_spec
 
 __all__ = [
     "ModelSpec", "ModelModule", "ModelConnection", "TensorShape",
     "ExperimentSpecV2", "MODEL_PRIMITIVES",
     "validate_architecture", "validate_proposal_strict",
-    "ArchitectureValidationError",
+    "ArchitectureValidationError", "ModelExecutionResult", "execute_model_spec",
 ]

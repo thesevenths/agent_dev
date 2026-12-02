@@ -69,3 +69,19 @@ class TestReport:
         report = build_capability_report([], output_dir=tmp_path)
         assert (tmp_path / "capability_report.json").exists()
         assert report["sha256"]
+
+
+class TestContractIntegrity:
+    def test_assert_frozen_contract_passes(self):
+        from research_runtime.protocols import EvaluationContract
+        from research_runtime.evaluation import assert_frozen_contract
+        c = EvaluationContract(thresholds={"mse": 0.1})
+        assert_frozen_contract(c, c.sha256)
+
+    def test_assert_frozen_contract_detects_swap(self):
+        from research_runtime.protocols import EvaluationContract
+        from research_runtime.evaluation import (
+            ContractViolationError, assert_frozen_contract)
+        c = EvaluationContract(thresholds={"mse": 0.1})
+        with pytest.raises(ContractViolationError, match="contract changed"):
+            assert_frozen_contract(c, "different_sha")

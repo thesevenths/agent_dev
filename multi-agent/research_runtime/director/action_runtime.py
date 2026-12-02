@@ -1,8 +1,9 @@
 """Runtime action executor: execute the LLM's chosen action, or refuse it.
 
-Capabilities are injected as callables so this module stays engine-agnostic.
-A missing capability returns ACTION_UNAVAILABLE -- it is NEVER silently replaced
-by a different action or reported as a successful experiment.
+Directive §3: NO no-op success. Every one of the 16 actions has a real handler
+(see action_handlers.py). If a handler cannot genuinely execute it raises
+ActionUnavailableError -> ACTION_UNAVAILABLE; failures are FAILED; policy
+violations are REJECTED. EXECUTED is reserved for a persisted real artifact.
 """
 from __future__ import annotations
 
@@ -18,6 +19,11 @@ from ..protocols.research_decision import (
     ResearchDecision,
     validate_decision,
 )
+from .action_handlers import (
+    DEFAULT_HANDLERS,
+    ActionUnavailableError,
+    HandlerContext,
+)
 from .research_director import ResearchDirector
 
 
@@ -32,12 +38,9 @@ class ActionResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "decision_id": self.decision_id,
-            "action": self.action.value,
-            "status": self.status,
-            "reason": self.reason,
-            "artifact_ref": self.artifact_ref,
-            "payload": self.payload,
+            "decision_id": self.decision_id, "action": self.action.value,
+            "status": self.status, "reason": self.reason,
+            "artifact_ref": self.artifact_ref, "payload": self.payload,
         }
 
 
@@ -48,7 +51,7 @@ def _sha(obj: Any) -> str:
 
 
 class ActionRuntime:
-    """Validates then executes a ResearchDecision against injected capabilities."""
+    """Validates then executes a ResearchDecision against REAL handlers."""
 
     def __init__(
         self,
@@ -59,6 +62,9 @@ class ActionRuntime:
         remaining_budget: Callable[[], dict[str, float | int]],
         frozen_contract_sha: str,
         resolved_evidence_count: Callable[[], int],
+        handler_context: HandlerContext | None = None,
+        overrides: dict[ResearchAction,
+                        Callable[[HandlerContext, dict[str, Any]], dict[str, Any]]] | None = None,
     ):
         self.capabilities = dict(capabilities)
         self.director = director
@@ -67,34 +73,28 @@ class ActionRuntime:
         self._remaining = remaining_budget
         self._contract_sha = frozen_contract_sha
         self._evidence_count = resolved_evidence_count
+        self.ctx = handler_context or HandlerContext(
+            artifacts_dir=self.evidence_dir / "artifacts",
+            capabilities=self.capabilities,
+        )
+        self.handlers: dict[ResearchAction,
+                            Callable[[HandlerContext, dict[str, Any]], dict[str, Any]]] = \
+            dict(DEFAULT_HANDLERS)
+        if overrides:
+            self.handlers.update(overrides)
 
-    # action -> capability key; actions with no injected handler are local no-ops
-    # that still write a provenance record (they change research state, not data).
-    _HANDLER_KEY: dict[ResearchAction, str | None] = {
-        ResearchAction.DISCOVER_QUESTION: None,
-        ResearchAction.REVIEW_LITERATURE: "literature",
-        ResearchAction.FORM_HYPOTHESIS: None,
-        ResearchAction.FORM_COMPETING_THEORIES: None,
-        ResearchAction.DESIGN_EXPERIMENT: "experiment_design",
-        ResearchAction.RUN_EXPERIMENT: "engine",
-        ResearchAction.ANALYZE_RESULTS: None,
-        ResearchAction.SEARCH_COUNTEREXAMPLE: "llm",
-        ResearchAction.ANALYZE_CONFOUNDERS: None,
-        ResearchAction.REVISE_THEORY: None,
-        ResearchAction.DISCOVER_NEW_THEORY: None,
-        ResearchAction.VERIFY_FINDING: "engine",
-        ResearchAction.TRANSFER_TO_NEW_DOMAIN: None,
-        ResearchAction.IMPROVE_RESEARCH_METHOD: "harness",
-        ResearchAction.REVISE_OBJECTIVE: None,
-        ResearchAction.STOP_RESEARCH: None,
-    }
+        # Fail fast at construction: every action must have a CALLABLE handler.
+        # A None/placeholder value is forbidden -- that was the no-op loophole.
+        missing = [
+            a.value for a in ResearchAction
+            if not callable(self.handlers.get(a))
+        ]
+        if missing:
+            raise RuntimeError(
+                f"no real handler for actions: {missing}; no-op success is forbidden")
 
     def execute(self, decision: ResearchDecision) -> ActionResult:
-        # 1. Protocol/policy gate. Rejection is recorded, never disguised.
-        # Capability existence is a *protocol-level* fact (the action kind is
-        # known); whether a handler is actually injected is a *runtime* fact,
-        # checked below and reported as ACTION_UNAVAILABLE. Keeping them
-        # separate prevents a missing handler from being mislabelled REJECTED.
+        # 1. Protocol/policy gate.
         protocol_capabilities = frozenset(
             spec.get("requires_capability", "") for spec in ACTION_REQUIREMENTS.values()
             if spec.get("requires_capability")
@@ -112,56 +112,50 @@ class ActionRuntime:
             decision.runtime_rejection_reason = str(exc)
             self.director.record_execution(
                 decision.decision_id, status="REJECTED", reason=str(exc))
-            return ActionResult(
-                decision.decision_id, decision.selected_action,
-                "REJECTED", reason=str(exc))
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "REJECTED", reason=str(exc))
 
-        spec = ACTION_REQUIREMENTS[decision.selected_action]
-        handler_key = self._HANDLER_KEY[decision.selected_action]
+        # 2. Real handler execution -- no generic payload, no None fallback.
+        handler = self.handlers[decision.selected_action]
+        decision_payload = decision.model_dump(mode="json")
+        try:
+            payload = handler(self.ctx, decision_payload)
+        except ActionUnavailableError as exc:
+            decision.execution_status = "ACTION_UNAVAILABLE"
+            reason = str(exc)
+            self.director.record_execution(
+                decision.decision_id, status="ACTION_UNAVAILABLE", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "ACTION_UNAVAILABLE", reason=reason)
+        except Exception as exc:
+            decision.execution_status = "FAILED"
+            reason = f"{type(exc).__name__}: {exc}"
+            self.director.record_execution(
+                decision.decision_id, status="FAILED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "FAILED", reason=reason)
 
-        # 2. Capability check: missing capability is explicit, not a fallback.
-        payload: dict[str, Any] = {}
-        if handler_key is not None:
-            handler = self.capabilities.get(handler_key)
-            if handler is None:
-                decision.execution_status = "ACTION_UNAVAILABLE"
-                reason = f"capability {handler_key!r} not registered"
-                self.director.record_execution(
-                    decision.decision_id, status="ACTION_UNAVAILABLE", reason=reason)
-                return ActionResult(
-                    decision.decision_id, decision.selected_action,
-                    "ACTION_UNAVAILABLE", reason=reason)
-
-            try:
-                payload = handler(decision.model_dump(mode="json"))
-            except Exception as exc:
-                decision.execution_status = "FAILED"
-                reason = f"{type(exc).__name__}: {exc}"
-                self.director.record_execution(
-                    decision.decision_id, status="FAILED", reason=reason)
-                return ActionResult(
-                    decision.decision_id, decision.selected_action,
-                    "FAILED", reason=reason)
-        else:
-            # LLM reasoning is audit metadata only -- it must NEVER appear in
-            # the result payload that downstream research treats as data.
-            payload = {
-                "writes": spec["writes"],
-                "selected_action": decision.selected_action.value,
-                "target_question": decision.target_question,
-                "falsification_condition": decision.falsification_condition,
-            }
+        # EXECUTED requires a concrete artifact path from the handler.
+        artifact_ref = str(payload.get("artifact_path", "") or "")
+        if not artifact_ref or not Path(artifact_ref).exists():
+            decision.execution_status = "FAILED"
+            reason = "handler returned EXECUTED without a persisted artifact"
+            self.director.record_execution(
+                decision.decision_id, status="FAILED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "FAILED", reason=reason)
 
         # 3. Record raw evidence with provenance. LLM prose never becomes data.
         record = {
             "decision_id": decision.decision_id,
             "action": decision.selected_action.value,
             "status": "EXECUTED",
-            "writes": spec["writes"],
+            "writes": ACTION_REQUIREMENTS[decision.selected_action]["writes"],
             "reasoning_audit_only": decision.reasoning[:1000],
             "evidence_refs": list(decision.evidence_references),
             "memory_refs": list(decision.memory_references),
             "result": payload,
+            "artifact_ref": artifact_ref,
         }
         raw = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
         artifact = self.evidence_dir / f"{decision.decision_id}.json"
@@ -169,8 +163,7 @@ class ActionRuntime:
         record["evidence_sha256"] = _sha(raw)
         decision.execution_status = "EXECUTED"
         self.director.record_execution(
-            decision.decision_id, status="EXECUTED",
-            result_ref=str(artifact.name))
-        return ActionResult(
-            decision.decision_id, decision.selected_action, "EXECUTED",
-            artifact_ref=str(artifact), payload=record)
+            decision.decision_id, status="EXECUTED", result_ref=artifact.name)
+        return ActionResult(decision.decision_id, decision.selected_action,
+                            "EXECUTED", artifact_ref=str(artifact),
+                            payload=record)

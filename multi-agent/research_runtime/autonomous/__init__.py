@@ -2,18 +2,20 @@
 
 run_autonomous_research(prompt, budget, options) -> AutonomousResearchResult
 
-A single while-budget loop: retrieve -> decide -> execute -> record evidence ->
-analyze -> update memory/state -> decide again. No fixed research-stage
-transitions are imposed by the runtime.
+Single while-budget loop using ONE ResearchMemoryStore, real Scientific
+Analysis artifacts and per-reference evidence resolution.
 """
 from .loop import (
     AutonomousResearchResult,
-    ResearchMemory,
+    EvidenceIssue,
+    LegacyMemoryReader,
     ResearchState,
+    resolve_evidence_references,
     run_autonomous_research,
 )
 
 __all__ = [
     "run_autonomous_research", "AutonomousResearchResult",
-    "ResearchMemory", "ResearchState",
+    "ResearchState", "LegacyMemoryReader", "EvidenceIssue",
+    "resolve_evidence_references",
 ]

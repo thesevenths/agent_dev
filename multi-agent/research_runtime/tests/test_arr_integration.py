@@ -30,18 +30,30 @@ def _act(action: str, **kw):
 
 class TestAutonomousResearchIntegration:
     def test_full_chain_with_mock_llm(self, tmp_path):
+        import hashlib
+        ev_dir = tmp_path / "run" / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        rec = {"decision_id": "prior", "result": {"claim": "capacity helps"}}
+        rec["evidence_sha256"] = hashlib.sha256(json.dumps(
+            rec, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        (ev_dir / "ev_prior.json").write_text(json.dumps(rec), encoding="utf-8")
+
         gen = MockGenerate([
             _act("DISCOVER_QUESTION", target_question="does structure matter?"),
-            _act("FORM_HYPOTHESIS", target_question="more capacity helps"),
-            _act("SEARCH_COUNTEREXAMPLE"),
+            _act("FORM_HYPOTHESIS", target_question="more capacity helps",
+                 falsification_condition="control at fixed epochs shows no gain"),
+            _act("SEARCH_COUNTEREXAMPLE", target_question="capacity helps",
+                 evidence_references=["ev_prior"]),
+            json.dumps({"scenario": "fixed-epoch control",
+                        "minimal_experiment": "width sweep at fixed epochs",
+                        "decision_impact": "REVISE_THEORY"}),
             _act("STOP_RESEARCH"),
         ])
-        caps = {"llm": lambda p: {"counterexample": "fixed-epoch control"}}
         result = run_autonomous_research(
             "Investigate capacity effects in world models",
             generate=gen, workdir=tmp_path / "run",
             budget=ResourceBudget(max_actions=10),
-            options={"capabilities": caps, "objective_id": "integ_1"},
+            options={"objective_id": "integ_1"},
         )
         assert result.stopped_by_llm
         assert result.state.current_question == "does structure matter?"
@@ -108,14 +120,13 @@ class TestRSIIntegration:
     def test_campaign_feeds_honest_report(self, tmp_path):
         rsi = run_recursive_harness_rsi_campaign(
             root=tmp_path,
-            config=CampaignConfig(generations=3, seeds=(1, 2)),
+            config=CampaignConfig(generations=3, seeds=(1, 2, 3)),
             baseline_harness={"score": 0.5},
             evolution_tasks=[{"id": "e1"}],
             promotion_tasks=[{"id": "p1"}],
             hidden_tasks=[{"id": "h1"}],
-            evaluator=lambda tasks, h: h.get("score", 0.5) + (
-                0.2 if tasks and tasks[0].get("id") == "p1" else 0),
-            improver=lambda h, exps, arm: {**h, "score": h["score"] + 0.1},
+            evaluator=lambda tasks, h, seed: h.get("score", 0.5),
+            improver=None,
         )
         report = build_capability_report([
             evaluate_capability(
