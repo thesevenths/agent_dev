@@ -79,8 +79,49 @@ class ResearchArtifactBundle:
         return _sha(self.to_dict())
 
 
+@dataclass(frozen=True)
+class TaskEnvelope:
+    """P1-3: framework-issued binding for a hidden task dispatch."""
+    task_id: str
+    question_sha256: str
+    context_sha256: str
+    campaign_id: str
+    nonce: str
+    signature: str = ""
+
+    def payload(self) -> dict[str, Any]:
+        return {"task_id": self.task_id,
+                "question_sha256": self.question_sha256,
+                "context_sha256": self.context_sha256,
+                "campaign_id": self.campaign_id, "nonce": self.nonce}
+
+    def sign(self, signer: Any) -> "TaskEnvelope":
+        object.__setattr__(self, "signature", signer.sign(self.payload()))
+        return self
+
+    def verify(self, signer: Any, task: HiddenTask, campaign_id: str) -> bool:
+        return (bool(self.signature) and signer.verify(self.payload(), self.signature)
+                and self.task_id == task.task_id
+                and self.question_sha256 == _sha(task.question)
+                and self.context_sha256 == _sha(task.context)
+                and self.campaign_id == campaign_id)
+
+
+def issue_envelope(
+    task: HiddenTask, campaign_id: str, signer: Any, nonce: str,
+) -> TaskEnvelope:
+    return TaskEnvelope(
+        task_id=task.task_id, question_sha256=_sha(task.question),
+        context_sha256=_sha(task.context), campaign_id=campaign_id,
+        nonce=nonce).sign(signer)
+
+
 HiddenARRRunner = Callable[[str, dict[str, Any], int], ResearchArtifactBundle]
 # signature: (task_prompt, harness, seed) -> bundle; answer/rubric NOT passed
+
+
+class ScoringFailed(RuntimeError):
+    """P1-7: worker/envelope failure -> SCORING_FAILED, never a silent retry."""
 
 
 def run_hidden_task(
@@ -88,17 +129,31 @@ def run_hidden_task(
     task: HiddenTask,
     harness: dict[str, Any],
     seed: int,
+    *, envelope: TaskEnvelope | None = None,
+    signer: Any | None = None,
+    campaign_id: str = "",
 ) -> ResearchArtifactBundle | None:
-    """Run a hidden task. No runner -> BLOCKED (None), never a fabricated score."""
+    """Run a hidden task with strict identity verification.
+
+    P1-1/2: task_id AND question must BOTH match exactly. No
+    object.__setattr__ mask -- a runner that returns a wrong identity is a
+    SCORING_FAILED, not a silently corrected bundle.
+    """
     if runner is None:
         return None
-    bundle = runner(task.prompt(), harness, seed)
+    if envelope is not None and signer is not None:
+        if not envelope.verify(signer, task, campaign_id):
+            raise ScoringFailed("task envelope invalid (task/question/context/campaign)")
+    try:
+        bundle = runner(task.prompt(), harness, seed)
+    except Exception as exc:
+        raise ScoringFailed(f"hidden runner failed: {exc}") from exc
     if not isinstance(bundle, ResearchArtifactBundle):
-        raise ValueError("hidden ARR runner must return ResearchArtifactBundle")
-    # Ensure the runner did not echo the answer/rubric back into the prompt field.
-    if task.question not in bundle.question and task.task_id != bundle.task_id:
-        raise ValueError("bundle does not correspond to the dispatched task")
-    # The FRAMEWORK owns task identity; a runner cannot lose or forge it.
-    # Without this, every multi-task campaign collided on an empty task_id.
-    object.__setattr__(bundle, "task_id", task.task_id)
+        raise ScoringFailed("hidden ARR runner must return ResearchArtifactBundle")
+    # BOTH fields must be exact. Substring containment allowed a wrong id.
+    if bundle.task_id != task.task_id:
+        raise ScoringFailed(
+            f"bundle task_id {bundle.task_id!r} != dispatched {task.task_id!r}")
+    if bundle.question != task.question:
+        raise ScoringFailed("bundle question != dispatched question")
     return bundle

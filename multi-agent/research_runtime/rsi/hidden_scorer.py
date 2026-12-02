@@ -68,6 +68,21 @@ class HiddenScorer:
         self._used_by: set[tuple[str, int]] = set()
         import secrets
         self._nonce = secrets.token_hex(16)  # signature salt, not derivable externally
+        # P1-4/5/8: one shared, PERSISTENT query registry across both scoring
+        # entry points. Survives process restart; key = (gen, arm, task, seed).
+        self._ledger_path = Path(self._path).with_name(
+            f"arr_hidden_queries_{self._nonce[:8]}.jsonl")
+        self._used_queries: set[tuple[int, str, str, int]] = set()
+        if self._ledger_path.exists():
+            for line in self._ledger_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    self._used_queries.add((
+                        int(row["generation"]), str(row["arm"]),
+                        str(row["task_id"]), int(row["seed"])))
+        # P1-7: HMAC signing key from env; no key -> fail closed on signatures.
+        from ..memory.receipt_signer import signer_from_env_or_none
+        self._signer = signer_from_env_or_none("ARR_HIDDEN_HMAC_KEY")
 
     @property
     def sha256(self) -> str:
@@ -79,17 +94,43 @@ class HiddenScorer:
     def __repr__(self) -> str:
         return f"<HiddenScorer sha={self._sha[:12]} sealed=True>"
 
+    def _register_query(
+        self, generation: int, arm: str, task_id: str, seed: int,
+    ) -> None:
+        """P1-4/5: single gate for BOTH score() and score_bundle()."""
+        key = (int(generation), str(arm), str(task_id), int(seed))
+        if key in self._used_queries:
+            raise RuntimeError(
+                f"hidden set already queried for {generation}/{arm}/{task_id}/{seed}")
+        # Exclusive append: record BEFORE scoring so a worker failure cannot
+        # be used to probe the hidden set repeatedly.
+        with self._ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"generation": key[0], "arm": key[1],
+                                 "task_id": key[2], "seed": key[3]},
+                                sort_keys=True) + "\n")
+            fh.flush()
+            import os as _os
+            _os.fsync(fh.fileno())
+        self._used_queries.add(key)
+
+    def _signed(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature."""
+        status = "INCONCLUSIVE" if self._signer is None else "SIGNED"
+        signed_payload = {**payload, "signature_status": status}
+        sig = self._signer.sign(signed_payload) if self._signer else ""
+        return {**signed_payload, "signature": sig}
+
     def score(
         self, *, generation: int, arm: str, seed: int,
         capability_scores: CapabilityScores,
+        task_id: str = "",
     ) -> dict[str, Any]:
         if generation != self._terminal:
             raise RuntimeError(
                 f"hidden set only scorable at generation {self._terminal}")
-        pair = (arm, seed)
-        if pair in self._used_by:
-            raise RuntimeError(f"hidden set already queried for {arm}/{seed}")
-        self._used_by.add(pair)
+        # P1-5: same key space as score_bundle -- cross-interface duplicate
+        # queries are now rejected.
+        self._register_query(generation, arm, task_id, seed)
 
         payload_path = Path(self._path).with_name(
             f"arr_hidden_payload_{self._nonce[:8]}_{_sha([arm, seed])[:8]}.json")
@@ -113,11 +154,13 @@ class HiddenScorer:
         finally:
             # Child input is ephemeral; hidden cases file stays sealed.
             payload_path.unlink(missing_ok=True)
-        return {
+        # P1-7: the child's bare SHA256 is NOT a signature; re-sign with HMAC.
+        return self._signed({
             "score": float(out["score"]), "n": int(out["n"]),
-            "signature": str(out["signature"]),
-            "arm": arm, "seed": seed, "generation": generation,
-        }
+            "child_digest": str(out["signature"]),
+            "arm": arm, "seed": seed, "task_id": task_id,
+            "generation": generation,
+        })
 
     def score_bundle(
         self, *, generation: int, arm: str, seed: int,
@@ -133,11 +176,8 @@ class HiddenScorer:
         # every hidden task to the runner, so keying only by (arm, seed)
         # made multi-task campaigns crash on the second task.
         task_id = str(getattr(bundle, "task_id", ""))
-        pair = (arm, seed, task_id)
-        if pair in self._used_by:
-            raise RuntimeError(
-                f"hidden set already queried for {arm}/{seed}/{task_id}")
-        self._used_by.add(pair)
+        # P1-4/5: identical registry gate as score().
+        self._register_query(generation, arm, task_id, seed)
         cases = json.loads(Path(self._path).read_text(encoding="utf-8"))["cases"]
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
         # Deterministic rubric: each case checks a frozen structural/scientific
@@ -161,16 +201,14 @@ class HiddenScorer:
         # to scientific quality. A hundred empty questions cannot raise score.
         structural = self._structural_integrity(data)
         all_inconclusive = all(j.get("status") == "INCONCLUSIVE" for j in judgments)
-        return {
+        return self._signed({
             "score": mean, "n": len(scores), "arm": arm, "seed": seed,
-            "generation": generation,
+            "task_id": task_id, "generation": generation,
             "scientific_quality": judgments,
             "structural_integrity": structural,
             "verdict": "INCONCLUSIVE" if all_inconclusive else "ASSESSED",
             "bundle_sha256": getattr(bundle, "sha256", ""),
-            "signature": hashlib.sha256(json.dumps(
-                {"score": mean, "n": len(scores)}, sort_keys=True).encode()).hexdigest(),
-        }
+        })
 
     @staticmethod
     def _structural_integrity(data: dict[str, Any]) -> dict[str, Any]:

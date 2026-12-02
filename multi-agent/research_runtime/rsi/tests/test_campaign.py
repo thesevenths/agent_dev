@@ -431,7 +431,8 @@ class TestThirdRoundRSIRegressions:
 
 
 class TestP0CIntegration:
-    def test_hidden_scorer_is_process_isolated(self, tmp_path):
+    def test_hidden_scorer_is_process_isolated(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.arr_capability_evaluator import CapabilityScores
         s = HiddenScorer([{"id": "SECRET_CASE", "metric": "overall",
@@ -569,20 +570,21 @@ class TestHiddenMultiTaskRegression:
 
 
 class TestHiddenDispatchTaskIdentity:
-    def test_framework_assigns_task_id_even_if_runner_omits(self):
+    def test_wrong_task_id_is_rejected_not_masked(self):
         from research_runtime.rsi.hidden_arr_runner import (
-            HiddenTask, ResearchArtifactBundle, run_hidden_task)
+            HiddenTask, ResearchArtifactBundle, run_hidden_task, ScoringFailed)
         h1 = HiddenTask(task_id="h1", question="Q1")
-        h2 = HiddenTask(task_id="h2", question="Q2")
-        # Runner returns a bundle WITHOUT task_id (realistic) but echoes prompt.
-        def runner(prompt, harness, seed):
-            d = json.loads(prompt)
-            return ResearchArtifactBundle(
-                task_id="", question=d["question"],
-                experiments=[{"id": "e"}])
-        b1 = run_hidden_task(runner, h1, {"h": 1}, 1)
-        b2 = run_hidden_task(runner, h2, {"h": 1}, 1)
-        assert b1.task_id == "h1" and b2.task_id == "h2"
+        # Runner echoes question but returns a WRONG task_id: must be rejected,
+        # never silently rewritten with object.__setattr__.
+        def wrong_id(prompt, harness, seed):
+            return ResearchArtifactBundle(task_id="ATTACKER", question="Q1")
+        with pytest.raises(ScoringFailed, match="task_id"):
+            run_hidden_task(wrong_id, h1, {}, 1)
+        # Wrong question with correct id must also be rejected independently.
+        def wrong_question(prompt, harness, seed):
+            return ResearchArtifactBundle(task_id="h1", question="DIFFERENT")
+        with pytest.raises(ScoringFailed, match="question"):
+            run_hidden_task(wrong_question, h1, {}, 1)
         assert json.loads(h1.prompt())["task_id"] == "h1"
         assert "answer" not in h1.prompt() and "threshold" not in h1.prompt()
 
@@ -636,3 +638,62 @@ class TestP0ScientificQualityAntiGaming:
         from research_runtime.rsi.scientific_quality import blind_review_metric
         r = blind_review_metric("novelty")
         assert r["score"] is None and r["status"] == "INCONCLUSIVE"
+
+
+class TestP1HiddenIdentityAndQueryRegistry:
+    def test_envelope_binds_all_fields(self, monkeypatch):
+        from research_runtime.rsi.hidden_arr_runner import (
+            HiddenTask, issue_envelope, run_hidden_task, ScoringFailed,
+            ResearchArtifactBundle)
+        from research_runtime.memory.receipt_signer import ReceiptSigner
+        signer = ReceiptSigner(b"hidden-envelope-test-key-0123456789")
+        task = HiddenTask(task_id="h1", question="Q1", context="CTX")
+        env = issue_envelope(task, "campaign-1", signer, "nonce-1")
+        assert env.verify(signer, task, "campaign-1")
+
+        def ok(prompt, harness, seed):
+            d = json.loads(prompt)
+            return ResearchArtifactBundle(task_id=d["task_id"], question=d["question"])
+        assert run_hidden_task(ok, task, {}, 1, envelope=env, signer=signer,
+                               campaign_id="campaign-1").task_id == "h1"
+        # Tampered question hash / wrong campaign -> rejected
+        from research_runtime.rsi.hidden_arr_runner import TaskEnvelope
+        bad = TaskEnvelope(task_id="h1", question_sha256="0"*64,
+                           context_sha256=env.context_sha256,
+                           campaign_id="campaign-1", nonce="nonce-1").sign(signer)
+        with pytest.raises(ScoringFailed, match="envelope"):
+            run_hidden_task(ok, task, {}, 1, envelope=bad, signer=signer,
+                            campaign_id="campaign-1")
+
+    def test_cross_interface_duplicate_query_rejected(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        from research_runtime.rsi.arr_capability_evaluator import CapabilityScores
+        s = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1)
+        # First query via score()
+        s.score(generation=1, arm="A", seed=7,
+                capability_scores=CapabilityScores(scores={"overall": 0.8}),
+                task_id="h1")
+        # Same (gen, arm, task, seed) via score_bundle() must be rejected.
+        with pytest.raises(RuntimeError, match="already queried"):
+            s.score_bundle(generation=1, arm="A", seed=7,
+                bundle=ResearchArtifactBundle(task_id="h1", question="q"))
+        s.cleanup()
+
+    def test_signature_verification_and_tamper(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        from research_runtime.memory.receipt_signer import ReceiptSigner
+        s = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1)
+        out = s.score_bundle(generation=1, arm="A", seed=3,
+            bundle=ResearchArtifactBundle(task_id="h1", question="q",
+                                          analysis=[{"x": 1}]))
+        signer = ReceiptSigner(b"test-hidden-key-0123456789abcdef")
+        payload = {k: v for k, v in out.items() if k != "signature"}
+        assert signer.verify(payload, out["signature"])
+        # Tamper score -> signature no longer verifies
+        payload["score"] = 1.0
+        assert not signer.verify(payload, out["signature"])
+        s.cleanup()
