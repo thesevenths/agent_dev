@@ -25,10 +25,28 @@ def _resolver(vid, vr):
     return bool(vid and vid != "exp1" and vr.get("result_hash")), "test replication verified"
 
 
+from research_runtime.memory.receipt_signer import _canonical_digest
+TEST_MANIFEST = {"experiment_id": "exp1", "metrics": {"mse": 0.01}}
+TEST_MANIFEST_SHA = _canonical_digest(TEST_MANIFEST)
+
+
+def _manifest_resolver(sha):
+    """TEST DOUBLE: resolve a manifest whose content hashes to the receipt."""
+    return TEST_MANIFEST if sha == TEST_MANIFEST_SHA else None
+
+
+def _em(store, validator=None):
+    """EvidenceMemory with a TEST HMAC key and manifest resolver wired."""
+    from research_runtime.memory.tests._receipt_fixture import test_signer
+    v = validator or EvidenceValidator(
+        _verifier, signer=test_signer(), manifest_resolver=_manifest_resolver)
+    return EvidenceMemory(store, v)
+
+
 def _fact(**kw):
     base = dict(
         experiment_id="exp1", hypothesis_id="h1", theory_id="t1",
-        raw_data_hash="raw1", code_commit="abc123", dataset_version="ds1",
+        raw_data_hash="raw1", evidence_sha256="exp1", manifest_sha256=TEST_MANIFEST_SHA, code_commit="abc123", dataset_version="ds1",
         configuration_hash="cfg1", engine_version="scinet1",
         evaluation_version="eval1", random_seeds=(1, 2, 3),
         metrics={"mse": 0.1}, uncertainty={"mse": 0.01},
@@ -50,7 +68,7 @@ def _receipt(item_id="k1", state="SUPPORTED"):
 class TestExperimentFact:
     def test_complete_fact_enters_memory(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store)
+        em = _em(store)
         item = em.record_experiment(_fact())
         assert item.entity_kind == "ExperimentResult"
         assert item.state == "UNDER_TEST"
@@ -60,7 +78,7 @@ class TestExperimentFact:
     def test_incomplete_fact_rejected(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
         with pytest.raises(ValueError, match="incomplete"):
-            EvidenceMemory(store).record_experiment(_fact(raw_data_hash=""))
+            _em(store).record_experiment(_fact(raw_data_hash=""))
 
 
 class TestPromotion:
@@ -69,13 +87,13 @@ class TestPromotion:
         item = store.add(KnowledgeItem(
             item_id="k1", entity_kind="ScientificFinding",
             claim="claim", origin="LLM", state="PROPOSED"))
-        em = EvidenceMemory(store)
+        em = _em(store)
         with pytest.raises(ValueError, match="denied"):
             em.promote(item_id="k1", fact=_fact(), target_state="SUPPORTED")
 
     def test_experiment_fact_can_promote_supported(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact())
         promoted = em.promote(item_id=stored.item_id, fact=_fact(),
                               target_state="SUPPORTED")
@@ -85,7 +103,7 @@ class TestPromotion:
 
     def test_replicated_needs_independent_record(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact())
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
         with pytest.raises(ValueError, match="verification_record with"):
@@ -102,7 +120,7 @@ class TestPromotion:
 
     def test_illegal_transition_rejected(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact())
         with pytest.raises(ValueError, match="illegal transition"):
             em.promote(item_id=stored.item_id, fact=_fact(),
@@ -110,7 +128,7 @@ class TestPromotion:
 
     def test_successive_promotion_does_not_overwrite(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact())
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
         assert len([x for x in store.all() if x.item_id == stored.item_id]) == 2
@@ -119,7 +137,7 @@ class TestPromotion:
 class TestBM25Retrieval:
     def test_retrieves_empirical_fact(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store)
+        em = _em(store)
         em.record_experiment(_fact(experiment_id="exp_mse"))
         store.add(KnowledgeItem(
             item_id="q1", entity_kind="ResearchQuestion", claim="question about mse"))
@@ -128,10 +146,10 @@ class TestBM25Retrieval:
 
     def test_counterevidence_not_filtered_by_default(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        store.add(KnowledgeItem(
+        from research_runtime.memory.tests._receipt_fixture import commit_supported
+        commit_supported(store, KnowledgeItem(
             item_id="k1", entity_kind="ScientificFinding",
             claim="method works", origin="EXPERIMENT", state="SUPPORTED",
-            validator_evidence_sha="c" * 64, validation_receipt=_receipt(),
             counterevidence=("counterexample X",)))
         assert len(BM25Retriever(store).retrieve(query="method")) == 1
         assert BM25Retriever(store).retrieve(
@@ -152,7 +170,7 @@ class TestBM25Retrieval:
 class TestFailClosedValidator:
     def test_no_verifier_denies_all_promotions(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store)  # no verifier
+        em = EvidenceMemory(store, EvidenceValidator())  # no verifier/key
         stored = em.record_experiment(_fact())
         with pytest.raises(ValueError, match="fail-closed"):
             em.promote(item_id=stored.item_id, fact=_fact(),
@@ -160,7 +178,7 @@ class TestFailClosedValidator:
 
     def test_fake_raw_hash_denied(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact(raw_data_hash="FAKE"))
         with pytest.raises(ValueError, match="unknown raw_data_hash"):
             em.promote(item_id=stored.item_id,
@@ -168,7 +186,7 @@ class TestFailClosedValidator:
 
     def test_wrong_fact_ownership_denied(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact(experiment_id="expA"))
         with pytest.raises(ValueError, match="different experiment"):
             em.promote(item_id=stored.item_id,
@@ -176,7 +194,7 @@ class TestFailClosedValidator:
 
     def test_replicated_same_experiment_denied(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         stored = em.record_experiment(_fact())
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
         verified = _fact(verification_record={
@@ -191,7 +209,7 @@ class TestFailClosedValidator:
 class TestP0CReplication:
     def test_replicated_without_resolver_denied(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))  # no resolver
+        em = _em(store)  # no resolver
         stored = em.record_experiment(_fact())
         em.promote(item_id=stored.item_id, fact=_fact(), target_state="SUPPORTED")
         verified = _fact(verification_record={
@@ -204,7 +222,7 @@ class TestP0CReplication:
 
     def test_promotion_requires_seeds_and_uncertainty(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        em = EvidenceMemory(store, EvidenceValidator(_verifier))
+        em = _em(store)
         weak = _fact(random_seeds=(1,), uncertainty={"mse": 0.01})
         stored = em.record_experiment(weak)
         with pytest.raises(ValueError, match="insufficient power"):

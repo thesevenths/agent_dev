@@ -53,7 +53,8 @@ class ExperimentFact(BaseModel):
     failures: tuple[str, ...] = ()
     counterexamples: tuple[str, ...] = ()
     applicability_conditions: tuple[str, ...] = ()
-    evidence_sha256: str = ""
+    evidence_sha256: str = ""  # manifest evidence_id (for chain verifier)
+    manifest_sha256: str = ""  # canonical digest of REAL manifest (for receipt)
     verification_record: dict[str, Any] = Field(default_factory=dict)
 
     def is_complete(self) -> bool:
@@ -108,16 +109,31 @@ class ValidationReceipt(BaseModel):
     target_state: str
     manifest_sha256: str
     validation_rule_sha256: str
+    validation_policy_sha256: str
     verifier_id: str
     fact_sha256: str
+    nonce: str  # unique, prevents replay
     created_at: str = ""
+    signature: str = ""  # HMAC-SHA256 over all other fields
 
-    @field_validator("manifest_sha256", "validation_rule_sha256", "fact_sha256")
+    @field_validator("manifest_sha256", "validation_rule_sha256",
+                     "validation_policy_sha256", "fact_sha256")
     @classmethod
     def _is_sha256(cls, v: str) -> str:
         if not re.fullmatch(r"[0-9a-f]{64}", v or ""):
             raise ValueError("must be a 64-hex sha256")
         return v
+
+    def signing_payload(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"signature"})
+
+    def sign(self, signer: Any) -> "ValidationReceipt":
+        object.__setattr__(self, "signature", signer.sign(self.signing_payload()))
+        return self
+
+    def is_signed_by(self, signer: Any) -> bool:
+        return bool(self.signature) and signer.verify(
+            self.signing_payload(), self.signature)
 
     def binds(self, item_id: str, state: str, manifest_sha256: str) -> bool:
         return (self.item_id == item_id and self.target_state == state
@@ -142,12 +158,18 @@ class EvidenceValidator:
         self,
         artifact_verifier: Callable[[ExperimentFact, str], tuple[bool, str]] | None = None,
         replication_resolver: Callable[[str, dict[str, Any]], tuple[bool, str]] | None = None,
+        signer: Any | None = None,
+        manifest_resolver: Callable[[str], dict[str, Any] | None] | None = None,
     ):
         self.artifact_verifier = artifact_verifier
         # P0-C: resolver(verification_experiment_id, verification_record)
         # MUST verify a SECOND independent chain exists with its own raw data
         # and recomputed result_hash. Without one, REPLICATED is unreachable.
         self.replication_resolver = replication_resolver
+        # P0-1: HMAC signer. No key -> no signed receipt -> no promotion.
+        self.signer = signer
+        # P0-1-6: re-verify the REAL manifest at receipt validation time.
+        self.manifest_resolver = manifest_resolver
 
     def validate(
         self, *, current: KnowledgeItem, fact: ExperimentFact,
@@ -228,6 +250,11 @@ class EvidenceValidator:
         if not ok:
             return ValidationResult(False, current.state,
                                     f"artifact verification failed: {reason}")
+        # P0-1: no HMAC key -> no signed receipt can be issued -> fail closed.
+        if self.signer is None:
+            return ValidationResult(
+                False, current.state,
+                "no receipt HMAC signer configured; promotion is fail-closed")
         return ValidationResult(True, target_state,
                                 "evidence validator approved", _sha(fact.to_dict()))
 
@@ -278,38 +305,58 @@ class EvidenceMemory:
             "verification_record": fact.verification_record,
             "fact_experiment_id": fact.experiment_id,
         }
-        # P0-B1/B4: bound receipt -- NOT a reusable self-hash.
-        # The manifest sha comes from the verified artifact identity.
-        manifest_sha = str(
-            getattr(fact, "evidence_sha256", "") or fact.experiment_id)
-        # Normalize to 64-hex (manifest ids may be shorter); the receipt binds
-        # item_id + state + the verified fact hash, all content-addressed.
+        # P0-1: HMAC-signed receipt binding item/state/fact/manifest/policy/
+        # validator + a fresh nonce. No bare self-hash can pass add() anymore.
         import hashlib
-        manifest_sha256 = hashlib.sha256(manifest_sha.encode()).hexdigest()
+        import secrets
+        # P0-1: the receipt binds the canonical digest of the REAL manifest,
+        # NOT a self-declared id string. Separate from evidence_sha256 which
+        # the chain verifier uses to locate the manifest.
+        manifest_sha256 = str(getattr(fact, "manifest_sha256", "") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+            raise ValueError(
+                "ExperimentFact.manifest_sha256 must be a 64-hex manifest digest")
         RULE_SHA = hashlib.sha256(
-            b"validation_rule_v1:bound_receipt:manifest+item+state").hexdigest()
+            b"validation_rule_v2:hmac_bound:item+state+fact+manifest+policy").hexdigest()
+        POLICY_SHA = hashlib.sha256(
+            json.dumps({
+                "power_min_seeds": 3,
+                "replication_requires_resolver": True,
+                "artifact_verifier_required": True,
+                "signature": "HMAC-SHA256",
+            }, sort_keys=True).encode()).hexdigest()
         receipt = ValidationReceipt(
             item_id=item_id, target_state=target_state,
             manifest_sha256=manifest_sha256,
             validation_rule_sha256=RULE_SHA,
+            validation_policy_sha256=POLICY_SHA,
             verifier_id="EvidenceValidator",
             fact_sha256=result.fact_sha256,
+            nonce=secrets.token_hex(16),
             created_at=datetime.now(timezone.utc).isoformat(),
+        ).sign(self.validator.signer)
+        # commit_promoted() validates the HMAC, re-verifies the manifest and
+        # registers the nonce (replay protection) atomically.
+        return self.store.commit_promoted(
+            current.model_copy(update={
+                "version": current.version + 1,
+                "state": target_state,
+                "parent_id": item_id,
+                "provenance": prov,
+                "validator_evidence_sha": result.fact_sha256,
+                "validation_receipt": receipt.model_dump(mode="json"),
+                # REPLICATED must support cross-domain transfer (>=0.6).
+                "confidence": (0.9 if target_state == "REPLICATED"
+                               else 0.7 if target_state == "SUPPORTED"
+                               else min(1.0, current.confidence + 0.1)),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "note": json.dumps(
+                    audit_note, ensure_ascii=False, sort_keys=True)[:2000],
+            }),
+            receipt.model_dump(mode="json"),
+            signer=self.validator.signer,
+            manifest_resolver=self.validator.manifest_resolver,
         )
-        return self.store.add(current.model_copy(update={
-            "version": current.version + 1,
-            "state": target_state,
-            "parent_id": item_id,
-            "provenance": prov,
-            "validator_evidence_sha": result.fact_sha256,
-            "validation_receipt": receipt.model_dump(mode="json"),
-            # REPLICATED must support cross-domain transfer (>=0.6).
-            "confidence": (0.9 if target_state == "REPLICATED"
-                           else 0.7 if target_state == "SUPPORTED"
-                           else min(1.0, current.confidence + 0.1)),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "note": json.dumps(audit_note, ensure_ascii=False, sort_keys=True)[:2000],
-        }))
 
 
 def _tokens(text: str) -> list[str]:

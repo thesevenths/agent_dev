@@ -448,7 +448,7 @@ class TestCounterexampleRealExecution:
 
 
 class TestEvidenceChainPromotion:
-    def test_real_experiment_can_promote_supported(self, tmp_path):
+    def test_real_experiment_can_promote_supported(self, tmp_path, monkeypatch):
         """A real engine run with complete provenance must reach SUPPORTED
         through EvidenceValidator -- not stay UNDER_TEST forever."""
         from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
@@ -471,6 +471,10 @@ class TestEvidenceChainPromotion:
                 evidence_references=["prior"]),
             act("STOP_RESEARCH"),
         ])
+        # P0-1: provision the out-of-band HMAC key so EvidenceValidator can
+        # sign a real receipt; no key = fail-closed promotion.
+        monkeypatch.setenv("ARR_RECEIPT_HMAC_KEY",
+                           "test-key-promotion-0123456789abcdef")
         run_autonomous_research(
             "promotion", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=5),

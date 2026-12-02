@@ -583,13 +583,24 @@ def run_autonomous_research(
                         from ..memory import EvidenceValidator
                         # Point the fact at the real manifest so the verifier
                         # can locate and re-check its artifacts.
+                        from ..memory.receipt_signer import _canonical_digest
+                        manifest_digest = _canonical_digest(manifest.to_dict())
                         fact = fact.model_copy(update={
+                            # Chain verifier locates the manifest by evidence_id;
+                            # the receipt binds its real content digest (below).
                             "evidence_sha256": manifest.evidence_id,
+                            "manifest_sha256": manifest_digest,
                             # Authoritative hash = hash of persisted raw data,
                             # not the caller's declared value.
                             "raw_data_hash": manifest.raw_data_hash})
+                        from ..memory import signer_from_env_or_none
                         ev_mem = EvidenceMemory(
-                            memory, EvidenceValidator(evidence_chain.verifier()))
+                            memory, EvidenceValidator(
+                                evidence_chain.verifier(),
+                                signer=signer_from_env_or_none(),
+                                manifest_resolver=(lambda sha:
+                                    manifest.to_dict() if sha == manifest_digest
+                                    else None)))
                         stored = ev_mem.record_experiment(fact)
                         # Promotion is attempted, never assumed: the verifier
                         # re-checks raw data, hashes, run record, metrics.

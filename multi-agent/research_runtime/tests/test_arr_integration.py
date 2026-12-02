@@ -89,16 +89,12 @@ class TestMemoryAndEvaluationIntegration:
         prov = EvidenceProvenance(
             evidence_id="ev1", experiment_id="exp1",
             raw_data_hash="h", configuration_hash="c", evaluation_version="v1")
-        store.add(KnowledgeItem(
+        from research_runtime.memory.tests._receipt_fixture import commit_supported
+        commit_supported(store, KnowledgeItem(
             item_id="f1", entity_kind="ScientificFinding",
             claim="method works", origin="EXPERIMENT",
             state="SUPPORTED", provenance=prov,
-            validator_evidence_sha="c" * 64,
-            validation_receipt={
-                "item_id": "f1", "target_state": "SUPPORTED",
-                "manifest_sha256": "a" * 64, "validation_rule_sha256": "b" * 64,
-                "verifier_id": "EvidenceValidator", "fact_sha256": "c" * 64,
-            }))
+            validator_evidence_sha="c" * 64))
         assert store.retrieve()[0].state == "SUPPORTED"
 
         # Even with grounded memory, no independent review -> science stays INCONCLUSIVE

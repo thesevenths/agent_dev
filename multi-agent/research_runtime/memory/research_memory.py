@@ -120,11 +120,18 @@ class ResearchMemoryStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._items: list[KnowledgeItem] = []
+        self._receipt_nonces: set[str] = set()
         self.integrity_ok = True
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    self._items.append(KnowledgeItem(**json.loads(line)))
+                    item = KnowledgeItem(**json.loads(line))
+                    self._items.append(item)
+                    # Restore used receipt nonces so replay is blocked across
+                    # process restarts, not only within one in-memory store.
+                    nonce = (item.validation_receipt or {}).get("nonce")
+                    if nonce:
+                        self._receipt_nonces.add(str(nonce))
             # P0-B2: a broken/tampered chain is NOT silently trusted.
             self.integrity_ok = self.verify_integrity()
             if not self.integrity_ok:
@@ -133,13 +140,46 @@ class ResearchMemoryStore:
                     "refusing to load tampered history")
 
     def add(self, item: KnowledgeItem) -> KnowledgeItem:
-        # VERIFIED is intentionally not in KNOWLEDGE_STATES.
-        # P0-B1/B4: promoted states require a BOUND ValidationReceipt, not a
-        # bare string. The receipt must bind this exact item_id + state and a
-        # 64-hex manifest sha. `origin` and free-form strings prove nothing.
+        # P0-1: ordinary add() may NEVER commit a promoted state. Only the
+        # dedicated commit_promoted() path (which validates an HMAC receipt
+        # against a real manifest) may do so.
         if item.state in ("SUPPORTED", "REPLICATED"):
-            self._require_valid_receipt(item)
+            raise ValueError(
+                f"{item.state} cannot be written via add(); use "
+                "EvidenceMemory.promote() with a signed receipt")
+        return self._append(item)
 
+    def commit_promoted(
+        self, item: KnowledgeItem, receipt: dict[str, Any],
+        *, signer: Any, manifest_resolver: Any | None = None,
+    ) -> KnowledgeItem:
+        """THE ONLY path to a promoted state. Validates the HMAC receipt,
+        re-verifies the real manifest, and rejects replay."""
+        from .evidence_memory import ValidationReceipt
+        vr = ValidationReceipt(**receipt) if isinstance(receipt, dict) else receipt
+        if item.state in ("SUPPORTED", "REPLICATED"):
+            if vr.target_state != item.state or vr.item_id != item.item_id:
+                raise ValueError("receipt does not bind this item/state")
+            if vr.fact_sha256 != item.validator_evidence_sha:
+                raise ValueError("receipt.fact_sha256 mismatch")
+            if not vr.is_signed_by(signer):
+                raise ValueError("receipt HMAC signature invalid")
+            if vr.nonce in self._receipt_nonces:
+                raise ValueError("receipt nonce replayed")
+            # P0-1-6: MANDATORY re-verification of the actual manifest.
+            # A resolver that cannot locate/recompute it fails closed.
+            if manifest_resolver is None:
+                raise ValueError("no manifest_resolver; receipt cannot be verified")
+            manifest = manifest_resolver(vr.manifest_sha256)
+            if manifest is None:
+                raise ValueError("receipt manifest cannot be resolved")
+            from .receipt_signer import _canonical_digest
+            if _canonical_digest(manifest) != vr.manifest_sha256:
+                raise ValueError("manifest content does not match receipt")
+            self._receipt_nonces.add(vr.nonce)
+        return self._append(item)
+
+    def _append(self, item: KnowledgeItem) -> KnowledgeItem:
         # P0-B2: append-only integrity chain. row_sha covers ALL fields except
         # itself; prev_row_sha links to the last persisted row.
         prev = self._items[-1].row_sha256 if self._items else ""
@@ -152,23 +192,6 @@ class ResearchMemoryStore:
             fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
                                 sort_keys=True) + "\n")
         return item
-
-    def _require_valid_receipt(self, item: KnowledgeItem) -> None:
-        import re
-        r = item.validation_receipt or {}
-        required = ("item_id", "target_state", "manifest_sha256",
-                    "validation_rule_sha256", "verifier_id", "fact_sha256")
-        if not all(r.get(k) for k in required):
-            raise ValueError(
-                f"{item.state} requires a bound ValidationReceipt with {required}")
-        if r.get("item_id") != item.item_id or r.get("target_state") != item.state:
-            raise ValueError("ValidationReceipt does not bind this item/state")
-        for k in ("manifest_sha256", "validation_rule_sha256", "fact_sha256"):
-            if not re.fullmatch(r"[0-9a-f]{64}", str(r.get(k, ""))):
-                raise ValueError(f"ValidationReceipt.{k} is not sha256")
-        if not item.validator_evidence_sha or \
-                item.validator_evidence_sha != r["fact_sha256"]:
-            raise ValueError("validator_evidence_sha must equal receipt.fact_sha256")
 
     def verify_integrity(self) -> bool:
         """P0-B2: re-verify the append-only hash chain over all rows."""
