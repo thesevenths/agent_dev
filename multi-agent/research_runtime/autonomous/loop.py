@@ -14,6 +14,7 @@ Directive fixes applied:
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import time
 from dataclasses import dataclass, field
@@ -278,6 +279,7 @@ class AutonomousResearchResult:
     stopped_by_llm: bool
     budget_exhausted: bool
     unresolved_evidence: list[dict[str, str]] = field(default_factory=list)
+    state_restore_status: str = "MISSING"  # VALID/MISSING/CORRUPT/OBJECTIVE_MISMATCH
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -317,6 +319,43 @@ def run_autonomous_research(
     # `contract.sha256` itself is a tautology; this captured value is the
     # reference the evaluator must match.
     frozen_contract_sha_at_creation = contract.sha256
+    # P1-7: objective isolation binding. Every persisted artifact is tied to
+    # this (objective_id, spec_sha256, contract_sha256) triple.
+    # Bind ONLY the objective's immutable definition -- not per-run options
+    # like handler_overrides/budget instances, which legitimately differ.
+    spec_sha256 = _sha({
+        "objective_id": spec.objective_id,
+        "original_prompt": spec.original_prompt,
+        "research_domain": spec.research_domain,
+        "research_intent": spec.research_intent,
+        "evaluation_metrics": sorted(spec.evaluation_metrics or ()),
+        "contract_sha256": frozen_contract_sha_at_creation,
+    })
+    binding_path = root / "objective_binding.json"
+    binding = {
+        "objective_id": spec.objective_id,
+        "spec_sha256": spec_sha256,
+        "contract_sha256": frozen_contract_sha_at_creation,
+    }
+    if binding_path.exists():
+        prior = json.loads(binding_path.read_text(encoding="utf-8"))
+        if prior.get("objective_id") != spec.objective_id:
+            # A DIFFERENT objective must start clean -- no inherited state.
+            for name in ("budget_ledger.jsonl", "research_state.json",
+                         "research_memory.jsonl", "action_ledger.jsonl"):
+                p = root / name
+                if p.exists():
+                    p.rename(root / f"{name}.other_objective.bak")
+            binding_path.write_text(json.dumps(binding, sort_keys=True),
+                                    encoding="utf-8")
+        elif prior.get("spec_sha256") != spec_sha256 or \
+                prior.get("contract_sha256") != frozen_contract_sha_at_creation:
+            raise RuntimeError(
+                "objective spec/contract changed; automatic resume BLOCKED "
+                "(same objective_id but different frozen definition)")
+    else:
+        binding_path.write_text(json.dumps(binding, sort_keys=True),
+                                encoding="utf-8")
 
     if generate is None:
         from ..llm_client import is_configured, make_generate
@@ -329,24 +368,35 @@ def run_autonomous_research(
     memory = ResearchMemoryStore(root / "research_memory.jsonl")
     legacy = LegacyMemoryReader(root / "memory.jsonl")  # compat read only
     state = ResearchState(objective_id=spec.objective_id)
-    # §9: restore FULL research state, not just budget/turn.
+    # P1-8: explicit restore status machine. CORRUPT is NEVER silently
+    # discarded -- it returns RESUME_BLOCKED without overwriting the original.
     state_path = root / "research_state.json"
+    state_restore_status = "MISSING"
     if state_path.exists() and options.get("resume_budget", True):
         try:
             saved = json.loads(state_path.read_text(encoding="utf-8"))
-            # P0-I2: verify objective identity AND content seal before restore.
+        except (ValueError, OSError, TypeError):
+            state_restore_status = "CORRUPT"
+        else:
             seal = saved.pop("state_sha256", "")
             if not seal or seal != _sha(saved):
-                raise RuntimeError("research_state.json seal mismatch; refusing restore")
-            if saved.get("objective_id") == spec.objective_id:
+                state_restore_status = "CORRUPT"
+            elif saved.get("objective_id") != spec.objective_id:
+                state_restore_status = "OBJECTIVE_MISMATCH"
+            elif saved.get("spec_sha256") != spec_sha256:
+                state_restore_status = "CORRUPT"
+            else:
+                state_restore_status = "VALID"
                 for field_name in ("current_question", "hypotheses", "theories",
                                    "completed_experiments", "counterexamples",
                                    "confounders", "failures", "decision_history",
                                    "analysis_results", "theory_changes", "turn"):
                     if field_name in saved:
                         setattr(state, field_name, saved[field_name])
-        except (ValueError, OSError, TypeError):
-            pass  # corrupt state must not crash; ledger is still authoritative
+    if state_restore_status in ("CORRUPT", "OBJECTIVE_MISMATCH"):
+        raise RuntimeError(
+            f"RESUME_BLOCKED: research_state.json status={state_restore_status} "
+            f"at {state_path}; original file left untouched")
 
     from ..director.action_handlers import HandlerContext
     from ..discovery_engine import DISCOVERY_HANDLERS, DiscoveryContext
@@ -384,6 +434,7 @@ def run_autonomous_research(
         frozen_contract_sha=frozen_contract_sha_at_creation,
     )
     budget_ledger_path = root / "budget_ledger.jsonl"
+    budget_ledger: list[dict[str, Any]] = []
     restored_turns = 0
     if budget_ledger_path.exists() and options.get("resume_budget", True):
         # P0-I1: restore ONLY from an intact append-only hash chain, with
@@ -396,13 +447,25 @@ def run_autonomous_research(
                 except ValueError:
                     raise RuntimeError("budget ledger has an unparseable row")
         prev = ""
+        prev_seq = 0
         for row in rows:
+            # P1-6: monotonic sequence + objective/spec binding per row.
+            if int(row.get("seq", -1)) <= prev_seq:
+                raise RuntimeError("budget ledger sequence not monotonic")
+            if row.get("objective_id") != spec.objective_id or \
+                    row.get("spec_sha256") != spec_sha256:
+                raise RuntimeError(
+                    "budget ledger belongs to a different objective/spec")
             if row.get("prev_row_sha", "") != prev:
                 raise RuntimeError("budget ledger hash chain broken")
             payload = dict(row); payload.pop("row_sha", None)
             if row.get("row_sha") != _sha(payload):
                 raise RuntimeError("budget ledger row seal mismatch")
             prev = row["row_sha"]
+            prev_seq = int(row["seq"])
+        # P1-6: keep the FULL verified history so new rows continue the same
+        # chain (prev_row_sha = last persisted row_sha, not empty).
+        budget_ledger.extend(rows)
         if rows:
             last = rows[-1]
             spec.resource_budget.used_actions = int(last.get("used_actions", 0))
@@ -429,7 +492,6 @@ def run_autonomous_research(
     stopped_by_llm = False
     turns = restored_turns  # never restart decision ids on resume
     max_turns = int(options.get("max_turns", 100))
-    budget_ledger: list[dict[str, Any]] = []
     all_unresolved: list[EvidenceIssue] = []
     start_time = time.monotonic()
 
@@ -664,15 +726,26 @@ def run_autonomous_research(
             "compute_units": round(elapsed_minutes, 4),
             "unresolved_evidence": [i.reason for i in issues],
         }
-        # P0-I1: hash chain over budget rows (append-only).
+        # P1-6: continue the persisted chain with monotonic seq + binding.
         prev_sha = budget_ledger[-1]["row_sha"] if budget_ledger else ""
         row["prev_row_sha"] = prev_sha
+        row["seq"] = (int(budget_ledger[-1]["seq"]) + 1) if budget_ledger else 1
+        row["objective_id"] = spec.objective_id
+        row["spec_sha256"] = spec_sha256
         row["row_sha"] = _sha(row)
         budget_ledger.append(row)
-        with budget_ledger_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        # Atomic single-line append (O_APPEND + fsync).
+        line = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        fd = os.open(budget_ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         # P0-I2: persist research state WITH a content seal for restore.
         state_payload = state.to_dict()
+        state_payload["spec_sha256"] = spec_sha256
+        state_payload["objective_id"] = spec.objective_id
         state_payload["state_sha256"] = _sha(state_payload)
         state_path.write_text(json.dumps(
             state_payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
@@ -729,6 +802,7 @@ def run_autonomous_research(
         budget_ledger=budget_ledger, evaluation=report,
         evidence_dir=str(evidence_dir), stopped_by_llm=stopped_by_llm,
         budget_exhausted=spec.resource_budget.exhausted(),
+        state_restore_status=state_restore_status,
         unresolved_evidence=[{"evidence_id": i.evidence_id, "reason": i.reason}
                              for i in all_unresolved],
     )

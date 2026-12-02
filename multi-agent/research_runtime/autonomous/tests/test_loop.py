@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from research_runtime.autonomous.loop import _sha
+
 import pytest
 
 from research_runtime.autonomous import (
@@ -539,3 +541,55 @@ class TestP0IBudgetIntegrity:
                 "tamper", generate=MockGenerate([act("STOP_RESEARCH")]),
                 workdir=tmp_path, budget=ResourceBudget(max_actions=5),
                 options={"objective_id": "tamper_obj", "handler_overrides": {}})
+
+
+class TestP1ResumeContinuityAndIsolation:
+    def _run(self, workdir, prompt, objective_id, **kw):
+        gen = MockGenerate([act("DISCOVER_QUESTION", target_question=prompt),
+                            act("STOP_RESEARCH")] * 2)
+        options = {"objective_id": objective_id, "handler_overrides": {},
+                   "disable_plan_gate": True}
+        options.update(kw)
+        return run_autonomous_research(
+            prompt, generate=gen, workdir=workdir,
+            budget=ResourceBudget(max_actions=5), options=options)
+
+    def test_multi_restart_budget_chain_continuous(self, tmp_path):
+        for i in range(3):
+            self._run(tmp_path, "persistent objective", "obj_a")
+            rows = [json.loads(l) for l in
+                    (tmp_path / "budget_ledger.jsonl").read_text(
+                        encoding="utf-8").splitlines()]
+            prev = ""
+            for r in rows:
+                assert r["prev_row_sha"] == prev
+                payload = dict(r); payload.pop("row_sha")
+                assert r["row_sha"] == _sha(payload)
+                assert r["objective_id"] == "obj_a"
+                prev = r["row_sha"]
+            assert [r["seq"] for r in rows] == list(range(1, len(rows) + 1))
+
+    def test_different_objective_does_not_inherit_state(self, tmp_path):
+        self._run(tmp_path, "objective A question", "obj_a")
+        a_rows = (tmp_path / "budget_ledger.jsonl").read_text(encoding="utf-8")
+        self._run(tmp_path, "objective B question", "obj_b")
+        b_rows = [json.loads(l) for l in
+                  (tmp_path / "budget_ledger.jsonl").read_text(
+                      encoding="utf-8").splitlines()]
+        assert all(r["objective_id"] == "obj_b" for r in b_rows)
+        assert all("obj_a" not in json.dumps(r) for r in b_rows)
+        assert (tmp_path / "budget_ledger.jsonl.other_objective.bak").exists()
+
+    def test_corrupt_state_blocks_resume(self, tmp_path):
+        self._run(tmp_path, "state objective", "obj_state")
+        sp = tmp_path / "research_state.json"
+        original = sp.read_text(encoding="utf-8")
+        sp.write_text(original[:len(original)//2], encoding="utf-8")  # truncate
+        with pytest.raises(RuntimeError, match="RESUME_BLOCKED.*CORRUPT"):
+            self._run(tmp_path, "state objective", "obj_state")
+        assert sp.read_text(encoding="utf-8") == original[:len(original)//2]
+
+    def test_same_id_different_spec_blocks_resume(self, tmp_path):
+        self._run(tmp_path, "original prompt", "obj_same")
+        with pytest.raises(RuntimeError, match="automatic resume BLOCKED"):
+            self._run(tmp_path, "CHANGED prompt", "obj_same")
