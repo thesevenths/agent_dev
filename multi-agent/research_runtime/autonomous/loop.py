@@ -361,14 +361,15 @@ def run_autonomous_research(
         theories=lambda: state.theories,
         questions=lambda: [state.current_question] if state.current_question else [],
     )
+    evidence_dir = root / "evidence"
     handler_ctx = HandlerContext(
-        artifacts_dir=root / "evidence" / "artifacts",
+        artifacts_dir=evidence_dir / "artifacts",
         capabilities=capabilities, generate=generate,
         discovery_context=discovery_ctx,
+        evidence_dir=evidence_dir,
     )
     # Default to REAL discovery handlers; explicit override can disable.
     handler_overrides = options.get("handler_overrides", DISCOVERY_HANDLERS)
-    evidence_dir = root / "evidence"
     # §5: real evidence chain bound to engine execution records. Used as the
     # EvidenceValidator's artifact verifier so promotions require real data.
     from ..evidence_chain import EvidenceChain

@@ -55,6 +55,7 @@ class HandlerContext:
         generate: Callable[[str], str] | None = None,
         theory_registry_path: str | Path | None = None,
         discovery_context: Any | None = None,
+        evidence_dir: str | Path | None = None,
     ):
         self.root = Path(artifacts_dir)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -64,6 +65,15 @@ class HandlerContext:
         # Optional provider for real discovery context (literature/memory/
         # theories/results). Without it, DISCOVER_QUESTION is unavailable.
         self.discovery_context = discovery_context
+        # Real evidence store for ref existence checks (§4.1/§5.2).
+        self.evidence_dir = Path(evidence_dir) if evidence_dir else None
+
+    def resolved_evidence_ids(self) -> set[str]:
+        """IDs of REAL sealed evidence artifacts, never caller claims."""
+        if self.evidence_dir is None:
+            return set()
+        return {p.stem for p in self.evidence_dir.glob("*.json")
+                if p.is_file()}
 
     def has_discovery_context(self) -> bool:
         return self.discovery_context is not None and any(
@@ -247,8 +257,7 @@ def handler_search_counterexample(ctx: HandlerContext, d: dict[str, Any]) -> dic
         raise ActionUnavailableError(
             "no real engine configured; counterexample candidate cannot be "
             "executed -- refusing to store text as a scientific result")
-    known_refs = set(ctx.discovery_context.resolved_evidence_ids()) if \
-        hasattr(ctx.discovery_context, "resolved_evidence_ids") else set(refs)
+    known_refs = ctx.resolved_evidence_ids()
     candidate = CounterexampleCandidate(
         candidate_id=str(c.raw_sha256 or _sha(c.to_dict()))[:16],
         claim=claim, scenario=c.minimal_experiment,

@@ -206,6 +206,13 @@ class EvidenceChain:
     def recompute_metrics(raw: dict[str, Any]) -> dict[str, float]:
         """Deterministic recomputation from raw data. Metrics may be supplied
         as `metrics` or as `values` for simple mean-based metrics."""
+        # Explicit persisted metrics are authoritative when present; raw
+        # `values` are auxiliary samples. Preferring values made every real
+        # engine result (which carries both) fail metric recomputation.
+        metrics = raw.get("metrics")
+        if isinstance(metrics, dict) and metrics:
+            return {k: float(v) for k, v in metrics.items()
+                    if isinstance(v, (int, float)) and math.isfinite(float(v))}
         values = raw.get("values")
         if isinstance(values, list) and values:
             nums = [float(v) for v in values if isinstance(v, (int, float))

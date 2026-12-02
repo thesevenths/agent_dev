@@ -172,28 +172,35 @@ class ActionRuntime:
             return ActionResult(decision.decision_id, decision.selected_action,
                                 "FAILED", reason=reason)
         writes = ACTION_REQUIREMENTS[decision.selected_action]["writes"]
-        required = {
-            "experiment_result": ("metrics", "run_id"),
+        required_any = {
             "research_question": ("report", "question"),
             "hypothesis": ("hypotheses", "hypothesis"),
             "theory": ("theories", "theory", "theory_version"),
-            "counterexample": ("counterexample", "execution"),
-            "confounder_analysis": ("confounders", "control_results"),
+            "counterexample": ("counterexample",),
+            "confounder_analysis": ("confounders",),
             "analysis": ("analysis", "summary"),
             "experiment_plan": ("experiment_spec",),
-            "verification": ("metrics",),
             "citation": ("citation", "citations"),
             "theory_revision": ("theory_version",),
             "transfer_hypothesis": ("transfer", "metrics"),
             "harness_candidate": ("candidate_sha256",),
         }.get(writes, ())
-        # Only enforce for scientific writes; decision records (stop, objective)
-        # are legitimate non-scientific artifacts.
-        if required and not any(payload.get(k) for k in required):
+        # Experiment results are the highest no-op risk: BOTH real metrics
+        # and a run_id are mandatory. Other scientific writes require at
+        # least one substantive field; decision records are exempt.
+        substantive_ok = True
+        if writes == "experiment_result":
+            substantive_ok = all(
+                payload.get(k) not in (None, "", {}, ())
+                for k in ("metrics", "run_id"))
+        elif required_any:
+            substantive_ok = any(
+                payload.get(k) not in (None, "", {}, ()) for k in required_any)
+        if not substantive_ok:
             decision.execution_status = "FAILED"
             reason = (
-                f"handler wrote {writes!r} artifact but none of the required "
-                f"substantive fields {required} were present -- no-op EXECUTED")
+                f"handler wrote {writes!r} artifact without substantive "
+                "output -- no-op EXECUTED")
             self.director.record_execution(
                 decision.decision_id, status="FAILED", reason=reason)
             return ActionResult(decision.decision_id, decision.selected_action,

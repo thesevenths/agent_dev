@@ -424,6 +424,7 @@ class TestCounterexampleRealExecution:
                 "falsification_condition": "no gain", "expected_observation": "mse",
                 "decision_impact": "REVISE_THEORY", "evidence_refs": ["prior"]}),
             discovery_context=DiscoveryContext(literature=caps["literature"]),
+            evidence_dir=ev,
         )
 
     def test_no_engine_refuses_to_store_counterexample(self, tmp_path):
@@ -489,3 +490,31 @@ class TestEvidenceChainPromotion:
         assert supported.validator_evidence_sha
         assert supported.provenance.raw_data_hash.startswith(("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"))
         assert len(supported.provenance.raw_data_hash) == 64  # real sha256, not "declared_wrong_hash"
+
+
+class TestFakeEvidenceRefRejected:
+    def test_fake_ref_never_confirms_counterexample(self, tmp_path):
+        from research_runtime.director.action_handlers import (
+            handler_search_counterexample, ActionUnavailableError)
+        from research_runtime.director import HandlerContext
+        from research_runtime.director.action_handlers import ArtifactStore
+        from research_runtime.discovery_engine import DiscoveryContext
+        # No evidence files at all -> every ref is fake
+        caps = {"engine": lambda d: {"status": "COMPLETED", "run_id": "r",
+                                     "baseline": 0.9, "primary_metric": "mse",
+                                     "metric_direction": "lower",
+                                     "metrics": {"mse": 0.95}}}
+        ctx = HandlerContext(
+            artifacts_dir=tmp_path / "a", capabilities=caps,
+            generate=lambda p: json.dumps({
+                "scenario": "s", "minimal_experiment": "run",
+                "falsification_condition": "f", "expected_observation": "mse"}),
+            discovery_context=DiscoveryContext(),
+            evidence_dir=tmp_path / "empty_evidence",
+        )
+        d = {"decision_id": "fake", "target_question": "claim",
+             "selected_action": "SEARCH_COUNTEREXAMPLE",
+             "evidence_references": ["TOTALLY_FAKE_REF"]}
+        out = handler_search_counterexample(ctx, d)
+        assert out["verdict"] == "INCONCLUSIVE"
+        assert "do not exist" in out["verdict_reason"]

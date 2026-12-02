@@ -247,6 +247,7 @@ def run_recursive_harness_rsi_campaign(
     hidden = HiddenScorer(hidden_tasks, cfg.terminal_generation or 0)
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
+    arr_runner_calls = [0]  # mutable counter; mutated at terminal scoring
 
     # Default ImproverSpec has at least one REAL rule. With an empty spec the
     # proposed harness equals the frozen harness (NO_CHANGE) forever, so
@@ -495,6 +496,7 @@ def run_recursive_harness_rsi_campaign(
                         # Real ARR research run -> structured capability
                         # scores (no LLM self-scoring, no generic harness).
                         arr_result = arr_runner(final_harness, seed, arm)
+                        arr_runner_calls[0] += 1
                         obs = evaluate_arr_run(result=arr_result)
                     else:
                         observed = float(evaluator(
@@ -653,9 +655,11 @@ def run_recursive_harness_rsi_campaign(
     # §3.1 / directive-1: a harness-only evaluator does NOT measure ARR's
     # research capability. Without a real arr_runner, capability verdicts
     # must stay INCONCLUSIVE -- no harness score laundering.
+    arr_ran = arr_runner is not None and arr_runner_calls[0] > 0
     result.verdicts["EVALUATION_BASIS"] = (
-        "arr_research_run" if arr_runner is not None else "harness_only")
-    if arr_runner is None:
+        "arr_research_run" if arr_ran else "harness_only")
+    result.verdicts["ARR_RUNNER_CALLS"] = arr_runner_calls[0]
+    if not arr_ran:
         for claim in ("RECURSIVE_IMPROVER_IMPROVEMENT", "RECURSIVE_VS_HARNESS_CAUSAL",
                       "SCIENTIFIC_JUDGMENT_VALIDATED", "RESEARCH_MEMORY_VALIDATED"):
             result.verdicts[claim] = "INCONCLUSIVE"
