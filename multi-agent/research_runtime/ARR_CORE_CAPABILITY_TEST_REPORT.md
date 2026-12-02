@@ -1,6 +1,6 @@
 # ARR Core Capability Test Report
 
-HEAD：`13ef70b8d6516f495f6fa3966d1e955c717b19e9`
+HEAD：以 `git rev-parse HEAD` 为准（报告随代码提交，提交哈希自引用不可固化）
 执行时间：2026-12-02
 工作目录：`E:/agent_dev/multi-agent`
 
