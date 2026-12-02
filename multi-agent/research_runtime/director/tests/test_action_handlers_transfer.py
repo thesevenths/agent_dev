@@ -73,3 +73,12 @@ class TestDirectorTransferEvidence:
         out["seeds"] = [1, 2, 3]
         with pytest.raises(ActionUnavailableError, match="per-seed execution records"):
             handler_transfer_to_new_domain(_handler(tmp_path, out), _decision())
+
+    def test_llm_supplied_evidence_is_rejected(self, tmp_path):
+        """P0-H3 reverse: evidence must come from the engine, not the LLM."""
+        out = _engine_out()
+        out.pop("applicability_evidence")
+        decision = _decision(applicability_evidence=(
+            {"evidence_ref": "e1", "condition": "fake", "matched": True},))
+        with pytest.raises(ActionUnavailableError, match="target-domain engine"):
+            handler_transfer_to_new_domain(_handler(tmp_path, out), decision)

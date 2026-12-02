@@ -451,14 +451,16 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
         raise ActionUnavailableError(
             "TRANSFER requires >=3 real per-seed execution records from the "
             "target-domain engine; an applicability_match boolean is not evidence")
-    applicability_evidence = (
-        out.get("applicability_evidence")
-        or changes.get("applicability_evidence"))
+    # Only the REAL target-engine result may supply evidence records. Taking
+    # them from LLM `changes` would just replace one self-attested boolean
+    # with self-attested "evidence".
+    applicability_evidence = out.get("applicability_evidence")
     if not isinstance(applicability_evidence, (tuple, list)) \
             or not applicability_evidence:
         raise ActionUnavailableError(
-            "TRANSFER requires applicability_evidence records with cited "
-            "conditions; an applicability_match boolean alone is not evidence")
+            "TRANSFER requires applicability_evidence records from the "
+            "target-domain engine with cited conditions; an "
+            "applicability_match boolean alone is not evidence")
     evidence = evaluate_transfer(
         source_domain=str(changes.get("source_domain", "")),
         source_theory=str(changes.get("source_theory", "")),
