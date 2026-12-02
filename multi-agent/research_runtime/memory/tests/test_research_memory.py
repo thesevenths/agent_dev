@@ -44,9 +44,9 @@ class TestKnowledgeStatus:
         assert "VERIFIED" not in KNOWLEDGE_STATES
         assert len(KNOWLEDGE_STATES) == 8
 
-    def test_llm_cannot_promote_without_provenance(self):
+    def test_no_direct_promotion_without_validator_sha(self):
         store = ResearchMemoryStore("/tmp/arr_mem_test_promote.jsonl")
-        with pytest.raises(ValueError, match="provenance"):
+        with pytest.raises(ValueError, match="validator_evidence_sha"):
             store.add(KnowledgeItem(
                 item_id="k1", entity_kind="ScientificFinding",
                 claim="X is true", origin="LLM", state="SUPPORTED"))
@@ -56,7 +56,7 @@ class TestKnowledgeStatus:
         item = store.add(KnowledgeItem(
             item_id="k2", entity_kind="ScientificFinding",
             claim="X improved MSE by 10%", origin="EXPERIMENT",
-            state="SUPPORTED", provenance=_prov(), confidence=0.8,
+            state="SUPPORTED", validator_evidence_sha="validated", provenance=_prov(), confidence=0.8,
             applicability=("small dataset",)))
         assert item.state == "SUPPORTED"
         assert store.latest("k2") is item
@@ -72,7 +72,7 @@ class TestMemoryBehavior:
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
         store.add(KnowledgeItem(
             item_id="k3", entity_kind="ScientificFinding",
-            claim="method works", origin="EXPERIMENT", state="SUPPORTED",
+            claim="method works", origin="EXPERIMENT", state="SUPPORTED", validator_evidence_sha="validated",
             provenance=_prov(), counterevidence=("counterexample X",)))
         items = store.retrieve(domain="generic", include_counterevidence=True)
         assert items[0].counterevidence == ("counterexample X",)
@@ -82,7 +82,7 @@ class TestMemoryBehavior:
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
         store.add(KnowledgeItem(
             item_id="k4", entity_kind="Theory", claim="theory v1",
-            origin="EXPERIMENT", state="SUPPORTED", provenance=_prov()))
+            origin="EXPERIMENT", state="SUPPORTED", validator_evidence_sha="validated", provenance=_prov()))
         v2 = store.weaken("k4", reason="counterexample found",
                           counterevidence_id="ce1")
         assert v2.version == 2
@@ -96,13 +96,13 @@ class TestMemoryBehavior:
         store.add(KnowledgeItem(
             item_id="k5", entity_kind="ScientificFinding",
             claim="method improves accuracy", domain="world_models",
-            origin="EXPERIMENT", state="SUPPORTED", provenance=prov,
+            origin="EXPERIMENT", state="SUPPORTED", validator_evidence_sha="validated", provenance=prov,
             claim_structure={"variable": "accuracy", "direction": "increase",
                              "population": "world_models"}))
         store.add(KnowledgeItem(
             item_id="k6", entity_kind="ScientificFinding",
             claim="method decreases accuracy", domain="world_models",
-            origin="EXPERIMENT", state="SUPPORTED", provenance=prov,
+            origin="EXPERIMENT", state="SUPPORTED", validator_evidence_sha="validated", provenance=prov,
             claim_structure={"variable": "accuracy", "direction": "decrease",
                              "population": "world_models"}))
         conflicts = store.detect_conflicts()
@@ -116,11 +116,11 @@ class TestMemoryBehavior:
         p.replication_status = "REPLICATED"
         store.add(KnowledgeItem(
             item_id="k7", entity_kind="ScientificFinding", claim="seeds matter",
-            domain="statistics", origin="EXPERIMENT", state="REPLICATED",
+            domain="statistics", origin="EXPERIMENT", state="REPLICATED", validator_evidence_sha="validated",
             provenance=p, confidence=0.9, applicability=("small samples",)))
         store.add(KnowledgeItem(
             item_id="k8", entity_kind="ScientificFinding", claim="unreplicated thing",
-            domain="physics", origin="EXPERIMENT", state="SUPPORTED",
+            domain="physics", origin="EXPERIMENT", state="SUPPORTED", validator_evidence_sha="validated",
             provenance=_prov(), confidence=0.9, applicability=("x",)))
         candidates = store.cross_domain_transfer_candidates(from_domain="statistics")
         assert all(x.state == "REPLICATED" for x in candidates)

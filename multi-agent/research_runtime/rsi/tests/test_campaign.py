@@ -305,7 +305,39 @@ class TestThirdRoundRSIRegressions:
                 base += 0.3
             return base + 0.01 * seed
 
-        r = _run(tmp_path, evaluator=ideal)
+        # Provide real ARR-run capability evidence: RSI arm gets a richer
+        # discovery+theory record than the harness-only arm, so the causal
+        # comparison on hidden tasks can yield a genuine PASS.
+        from research_runtime.discovery_engine import DiscoveredQuestion
+        class _Run:
+            turns = 6
+            unresolved_evidence = []
+            completed_experiments = []
+            failures = []
+            def __init__(self, strong):
+                self.state = _State(strong)
+            def to_dict(self): return {}
+        class _State:
+            def __init__(self, strong):
+                self.analysis_results = [{
+                    "kind": "question_discovery",
+                    "content": {"candidates": [{"question_id": "q1"},
+                                               {"question_id": "q2"}],
+                                "selected_question_ids": ["q1", "q2"]},
+                }] if strong else []
+                self.failures = []
+                self.completed_experiments = []
+            def __iter__(self): return iter([])
+
+        def runner(harness, seed, arm):
+            return _Run(strong=(arm == "RECURSIVE_RSI"))
+
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, baseline_harness={"score": 0.5},
+            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            hidden_tasks=[{"id": "h1", "metric": "question_discovery_quality",
+                           "threshold": 0.1}],
+            evaluator=ideal, arr_runner=runner)
         distinct = {
             p["to_version"] for p in r.strategy_promotions
             if p["arm"] == "RECURSIVE_RSI" and p["decision"] == "PROMOTED"
@@ -318,3 +350,43 @@ class TestThirdRoundRSIRegressions:
         v = ImproverVersion(spec=ImproverSpec())  # no rules
         v.propose({"score": 0.5}, [], "D", generation=0, seed=1)
         assert v.executions[0].status == "NO_CHANGE"
+
+
+class TestP0CIntegration:
+    def test_hidden_scorer_is_process_isolated(self, tmp_path):
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.arr_capability_evaluator import CapabilityScores
+        s = HiddenScorer([{"id": "SECRET_CASE", "metric": "overall"}], 2)
+        assert s.cases_accessible() is False
+        assert "SECRET_CASE" not in repr(s)
+        out = s.score(generation=2, arm="A", seed=1,
+                      capability_scores=CapabilityScores(scores={"overall": 0.8}))
+        assert out["score"] == 1.0  # 0.8 >= default threshold 0
+        assert len(out["signature"]) == 64
+        with pytest.raises(RuntimeError, match="already queried"):
+            s.score(generation=2, arm="A", seed=1,
+                    capability_scores=CapabilityScores(scores={"overall": 0.9}))
+        with pytest.raises(RuntimeError, match="only scorable"):
+            s.score(generation=1, arm="B", seed=1,
+                    capability_scores=CapabilityScores(scores={"overall": 0.9}))
+        s.cleanup()
+
+    def test_hidden_scoring_is_not_repeated(self, tmp_path):
+        r = _run(tmp_path)
+        pairs = [(x["arm"], x["seed"]) for x in r.hidden_access_ledger]
+        assert len(pairs) == len(set(pairs))  # no duplicate (arm, seed) queries
+        assert all(x["final_harness_sha"] for x in r.hidden_access_ledger)
+
+    def test_arr_runner_produces_capability_scores(self, tmp_path):
+        from research_runtime.rsi.arr_capability_evaluator import evaluate_arr_run
+        class FakeRun:
+            turns = 3
+            unresolved_evidence = []
+            state = None
+            def to_dict(self): return {}
+        s = evaluate_arr_run(result=FakeRun())
+        assert set(s.scores) >= {"question_discovery_quality",
+                                 "hypothesis_falsifiability",
+                                 "competing_theory_discrimination",
+                                 "unseen_task_generalization"}
+        assert s.scores["unseen_task_generalization"] == 0.0  # hidden not visible here

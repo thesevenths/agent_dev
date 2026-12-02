@@ -360,3 +360,37 @@ class TestEvidenceMemoryWiredIntoLoop:
         failures = [x for x in store.all() if x.entity_kind == "FailureExperience"]
         assert failures
         assert not [x for x in store.all() if x.entity_kind == "ExperimentResult"]
+
+
+class TestFullStateRecovery:
+    def test_research_state_restored_not_just_budget(self, tmp_path):
+        def g(q):
+            return MockGenerate([
+                act("DISCOVER_QUESTION", target_question=q),
+                json.dumps({"questions": [
+                    {"question": "Q1 about latent?", "scientific_value": 0.8,
+                     "falsifiability": 0.8, "feasibility": 0.8,
+                     "expected_information_gain": 0.8},
+                    {"question": "Q2 about seeds?", "scientific_value": 0.7,
+                     "falsifiability": 0.7, "feasibility": 0.7,
+                     "expected_information_gain": 0.7}]}),
+                act("STOP_RESEARCH"),
+            ])
+        lit = {"literature": lambda d: {"citations": [{"id": "r1"}]}}
+        r1 = run_autonomous_research(
+            "recover", generate=g("FIRST"), workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"capabilities": lit, "objective_id": "rec_obj"})
+        assert (tmp_path / "research_state.json").exists()
+        saved = json.loads((tmp_path / "research_state.json").read_text(encoding="utf-8"))
+        assert saved["objective_id"] == "rec_obj"
+        assert saved["decision_history"]
+
+        # Resume with only a STOP response: restored state must be present.
+        r2 = run_autonomous_research(
+            "recover", generate=MockGenerate([act("STOP_RESEARCH")]),
+            workdir=tmp_path, budget=ResourceBudget(max_actions=5),
+            options={"capabilities": lit, "objective_id": "rec_obj"})
+        assert r2.state.current_question == r1.state.current_question
+        assert r2.state.decision_history[:len(r1.state.decision_history)] == \
+               r1.state.decision_history

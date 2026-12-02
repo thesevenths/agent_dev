@@ -32,6 +32,8 @@ from .improver import (
     diff_specs,
 )
 from .paired_gate import PairedResult, PairedSample, paired_promotion_gate
+from .hidden_scorer import HiddenScorer
+from .arr_capability_evaluator import CapabilityScores, evaluate_arr_run
 
 ARM_NAMES: tuple[str, ...] = (
     "STATIC_BASELINE", "MEMORY_ONLY", "HARNESS_OPTIMIZATION", "RECURSIVE_RSI",
@@ -218,6 +220,7 @@ def run_recursive_harness_rsi_campaign(
     evaluator: Callable[[list[dict[str, Any]], dict[str, Any], int], float],
     improver: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None,
     improver_spec: ImproverSpec | None = None,
+    arr_runner: Callable[[dict[str, Any], int, str], Any] | None = None,
 ) -> RSICampaignResult:
     """Run four arms with per-generation frozen harness and paired gates.
 
@@ -228,7 +231,9 @@ def run_recursive_harness_rsi_campaign(
     cfg = config or CampaignConfig()
     out = Path(root)
     out.mkdir(parents=True, exist_ok=True)
-    hidden = _HiddenHolder(hidden_tasks, cfg.terminal_generation or 0)
+    # P0-C: hidden cases go into a process-isolated scorer; no evaluator,
+    # improver or Director gets a case reference.
+    hidden = HiddenScorer(hidden_tasks, cfg.terminal_generation or 0)
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
 
@@ -460,26 +465,63 @@ def run_recursive_harness_rsi_campaign(
                     "strategy_diff": strategy_diff.to_dict() if strategy_diff else None,
                 })
 
-            # ---- Hidden terminal: ONE evaluation per (arm, seed) ----
-            # Different seeds are independent terminal runs, not repeated
-            # queries of one result. This gives a real n for the final gate.
+            # ---- Hidden terminal: score the FINAL promoted version ----
+            # Do NOT use `frozen_current` (the generation-start harness);
+            # P0-C requires evaluating what actually survived promotion.
             terminal_hidden_scores: dict[int, float] = {}
+            final_harness = dict(state.harness)  # last promoted version
+            final_harness_sha = _sha(final_harness)
             if gen == cfg.terminal_generation:
                 for seed in cfg.seeds:
-                    terminal_hidden_scores[seed] = hidden.evaluate_sealed(
-                        generation=gen, evaluator=evaluator,
-                        harness=frozen_current, seed=seed, arm=arm)
+                    # The training evaluator sees only NON-hidden tasks.
+                    # The training evaluator only sees non-hidden tasks here.
+                    # When an ARR run evaluator is injected, its structured
+                    # capability vector is used instead of a single score.
+                    visible_tasks = [t for t in evolution_tasks
+                                     if t.get("id") not in
+                                     {h.get("id") for h in hidden_tasks}]
+                    if arr_runner is not None:
+                        # Real ARR research run -> structured capability
+                        # scores (no LLM self-scoring, no generic harness).
+                        arr_result = arr_runner(final_harness, seed, arm)
+                        obs = evaluate_arr_run(result=arr_result)
+                    else:
+                        observed = float(evaluator(
+                            visible_tasks, final_harness, seed))
+                        obs = CapabilityScores(scores={"overall": observed})
+                    # Hidden cases without an explicit metric probe the
+                    # aggregate capability; ensure 'overall' exists.
+                    if "overall" not in obs.scores:
+                        obs.scores["overall"] = obs.overall()
+                    scored = hidden.score(
+                        generation=gen, arm=arm, seed=seed,
+                        capability_scores=obs)
+                    terminal_hidden_scores[seed] = scored["score"]
+                    result.hidden_access_ledger.append({
+                        "arm": arm, "seed": seed, "generation": gen,
+                        "signature": scored["signature"],
+                        "final_harness_sha": final_harness_sha,
+                        "n": scored["n"],
+                    })
 
             # ---- Records for every seed in this generation (frozen version) ----
             for seed in cfg.seeds:
+                # Score the SAME harness recorded in this row. On the
+                # terminal generation that is the final promoted version,
+                # not the generation-start frozen copy.
+                score_harness = (final_harness
+                                 if gen == cfg.terminal_generation
+                                 else frozen_current)
                 evo_score = float(evaluator(
-                    evolution_tasks, frozen_current, seed))
+                    evolution_tasks, score_harness, seed))
                 promo_score = float(evaluator(
-                    ordered_promotion, frozen_current, seed))
+                    ordered_promotion, score_harness, seed))
                 hidden_score = terminal_hidden_scores.get(seed)
                 result.records.append(GenerationRecord(
                     arm=arm, generation=gen, seed=seed,
-                    harness_sha=frozen_current_sha,
+                    harness_sha=(final_harness_sha
+                                 if gen == cfg.terminal_generation
+                                 else frozen_current_sha),
                     improver_sha=state.improver.sha256,
                     evolution_score=evo_score,
                     promotion_score=promo_score,
@@ -510,6 +552,7 @@ def run_recursive_harness_rsi_campaign(
             and r.hidden_score is not None
         }
 
+    final_gates: dict[str, PairedResult] = {}
     base_hidden = _hidden_by_seed("STATIC_BASELINE")
     for arm in cfg.arms:
         arm_hidden = _hidden_by_seed(arm)
@@ -532,6 +575,7 @@ def run_recursive_harness_rsi_campaign(
         ]
         final_gate = paired_promotion_gate(
             final_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+        final_gates[arm] = final_gate
         result.verdicts[f"{arm}_EXECUTION"] = (
             "IMPROVED" if final_gate.decision == "PROMOTE" else "INCONCLUSIVE")
 
@@ -568,16 +612,35 @@ def run_recursive_harness_rsi_campaign(
         result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "INCONCLUSIVE"
         result.verdicts["STRATEGY_CHANGED"] = "PASS"
     elif not rsi_execution_improved:
-        # Strategy changed and was effective per-generation, but the overall
-        # arm did not beat static baseline on terminal hidden tasks.
         result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "INCONCLUSIVE"
         result.verdicts["STRATEGY_CHANGED"] = "PASS"
     else:
-        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = "PASS"
+        # Causal attribution (§3.4): recursive improvement must beat the
+        # HARNESS_OPTIMIZATION arm, not just STATIC_BASELINE. Otherwise the
+        # gain could come from harness tuning alone.
+        rsi_hidden = _hidden_by_seed("RECURSIVE_RSI")
+        ho_hidden = _hidden_by_seed("HARNESS_OPTIMIZATION")
+        common = sorted(set(rsi_hidden) & set(ho_hidden))
+        causal_samples = [
+            PairedSample(task_id="hidden_causal", seed=s,
+                         baseline_score=ho_hidden[s],
+                         candidate_score=rsi_hidden[s])
+            for s in common
+        ]
+        if len(causal_samples) < cfg.min_seeds:
+            causal = PairedResult(0, 0.0, 0.0, 0.0, cfg.mme, cfg.min_seeds, 0,
+                                  "INSUFFICIENT_POWER", "too few paired seeds")
+        else:
+            causal = paired_promotion_gate(
+                causal_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+        result.verdicts["RECURSIVE_VS_HARNESS_CAUSAL"] = causal.decision
+        result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = (
+            "PASS" if causal.decision == "PROMOTE" else "INCONCLUSIVE")
         result.verdicts["STRATEGY_CHANGED"] = "PASS"
 
     result.verdicts["SCIENTIFIC_FINDING"] = "INCONCLUSIVE"
-    result.hidden_access_ledger = list(hidden.access_ledger)
+    # Ledger entries are appended by HiddenScorer at each terminal scoring.
+    hidden.cleanup()
 
     (out / "campaign_result.json").write_text(
         json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str),

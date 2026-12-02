@@ -130,6 +130,17 @@ class ActionRuntime:
                                 "REJECTED", reason=str(exc))
 
         # 2. Real handler execution -- no generic payload, no None fallback.
+        # P0-8: idempotency check MUST precede the handler. Otherwise a
+        # resumed run re-executes the engine before discovering the id exists.
+        if (self.evidence_dir / f"{decision.decision_id}.json").exists():
+            decision.execution_status = "FAILED"
+            reason = (f"decision {decision.decision_id!r} already executed; "
+                      "refusing to repeat external side effects")
+            self.director.record_execution(
+                decision.decision_id, status="FAILED", reason=reason)
+            return ActionResult(decision.decision_id, decision.selected_action,
+                                "FAILED", reason=reason)
+
         handler = self.handlers[decision.selected_action]
         decision_payload = decision.model_dump(mode="json")
         try:

@@ -88,6 +88,9 @@ class KnowledgeItem(BaseModel):
     # Structured claim for conflict detection (not free-text negation).
     claim_structure: dict[str, Any] = Field(default_factory=dict)
     # e.g. {"variable": "mse", "direction": "decrease", "population": "pendulum"}
+    # Set ONLY by EvidenceValidator after artifact verification. An origin
+    # string ("EXPERIMENT"/"LLM") is never a promotion credential.
+    validator_evidence_sha: str = ""
 
     @field_validator("entity_kind")
     @classmethod
@@ -117,12 +120,15 @@ class ResearchMemoryStore:
                     self._items.append(KnowledgeItem(**json.loads(line)))
 
     def add(self, item: KnowledgeItem) -> KnowledgeItem:
-        # VERIFIED is intentionally not in KNOWLEDGE_STATES -- no such promotion.
-        if item.origin == "LLM" and item.state in ("SUPPORTED", "REPLICATED"):
-            if item.provenance is None or not item.provenance.complete:
-                raise ValueError(
-                    "LLM-origin knowledge cannot be SUPPORTED/REPLICATED without "
-                    "complete evidence provenance")
+        # VERIFIED is intentionally not in KNOWLEDGE_STATES.
+        # P0-E: NO caller may write a promoted state directly. Only a
+        # validator_evidence_sha (set by EvidenceValidator after verifying
+        # real artifacts) grants SUPPORTED/REPLICATED. `origin` is metadata,
+        # never a credential -- "EXPERIMENT" as a string proves nothing.
+        if item.state in ("SUPPORTED", "REPLICATED") and not item.validator_evidence_sha:
+            raise ValueError(
+                f"{item.state} requires validator_evidence_sha from "
+                "EvidenceValidator; origin string is not a credential")
         self._items.append(item)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,

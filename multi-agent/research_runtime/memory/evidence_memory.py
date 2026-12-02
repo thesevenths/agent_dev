@@ -219,6 +219,7 @@ class EvidenceMemory:
             "state": target_state,
             "parent_id": item_id,
             "provenance": prov,
+            "validator_evidence_sha": result.fact_sha256,
             # REPLICATED must support cross-domain transfer (>=0.6).
             "confidence": (0.9 if target_state == "REPLICATED"
                            else 0.7 if target_state == "SUPPORTED"

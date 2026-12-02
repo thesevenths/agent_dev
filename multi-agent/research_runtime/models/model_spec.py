@@ -130,6 +130,30 @@ def validate_architecture(spec: ModelSpec) -> dict[str, Any]:
             raise ArchitectureValidationError(
                 f"orphan modules: {sorted(orphans)}")
 
+    # DAG validation: cycles make a module graph unexecutable. Detect them
+    # deterministically before any claim of architectural legality.
+    adjacency: dict[str, set[str]] = {i: set() for i in ids}
+    for c in spec.connections:
+        adjacency[c.from_module].add(c.to_module)
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str) -> bool:
+        if node in visiting:
+            return True
+        if node in visited:
+            return False
+        visiting.add(node)
+        for nxt in adjacency[node]:
+            if _dfs(nxt):
+                return True
+        visiting.remove(node)
+        visited.add(node)
+        return False
+
+    if any(_dfs(i) for i in ids):
+        raise ArchitectureValidationError("connection graph contains a cycle")
+
     # Resource estimate (rough, deterministic): sum explicit params + shape numel.
     est_params = 0
     for m in spec.modules:

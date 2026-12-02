@@ -71,3 +71,17 @@ class TestModelExecutionBridge:
         assert r.status == "ENGINE_UNAVAILABLE"
         assert r.metrics == {}
         assert "no metrics fabricated" in r.reason
+
+
+class TestModelSpecDAG:
+    def test_cycle_rejected(self):
+        from research_runtime.models import ModelSpec, ModelModule, ModelConnection
+        from research_runtime.models.model_spec import ArchitectureValidationError
+        spec = ModelSpec(
+            modules=(ModelModule(module_id="a", kind="Encoder"),
+                     ModelModule(module_id="b", kind="Decoder")),
+            connections=(ModelConnection(from_module="a", to_module="b"),
+                         ModelConnection(from_module="b", to_module="a")),
+        )
+        with pytest.raises(ArchitectureValidationError, match="cycle"):
+            __import__("research_runtime.models.model_spec", fromlist=["validate_architecture"]).validate_architecture(spec)

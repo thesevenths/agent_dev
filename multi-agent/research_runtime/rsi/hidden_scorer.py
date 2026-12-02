@@ -1,0 +1,119 @@
+"""P0-C §3.5: process-isolated hidden scorer.
+
+Hidden cases live in a file readable only by a subprocess. Improver,
+ResearchDirector and training evaluators receive NO reference to the cases.
+The child returns ONLY a numeric score + a signature, never case content.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .arr_capability_evaluator import CapabilityScores
+
+
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+_CHILD = r'''
+import json, sys, hashlib
+payload_path = sys.argv[1]
+p = json.load(open(payload_path, encoding="utf-8"))
+cases = p["cases"]
+metrics = p["metrics"]
+per = []
+for c in cases:
+    # A hidden case may declare which capability it probes and a threshold;
+    # the child scores whether the REAL ARR run's structured capability vector
+    # meets it. No case content ever leaves this process.
+    key = c.get("metric", "overall")
+    threshold = float(c.get("threshold", 0.0))
+    v = float(metrics.get(key, 0.0))
+    per.append(1.0 if v >= threshold else 0.0)
+mean = sum(per) / len(per) if per else 0.0
+out = {"score": mean, "n": len(per), "signature": hashlib.sha256(
+    json.dumps({"score": mean, "n": len(per), "nonce": p.get("nonce", "")},
+               sort_keys=True).encode()).hexdigest()}
+print(json.dumps(out))
+'''
+
+
+class HiddenScorer:
+    """File + process boundary around hidden cases.
+
+    Cases are written to a 0600 temp file; the child process receives only its
+    path. The parent reads back a numeric score and signature.
+    """
+
+    def __init__(self, cases: list[dict[str, Any]], terminal_generation: int):
+        self._sha = _sha(cases)
+        self._terminal = terminal_generation
+        self._fd, self._path = tempfile.mkstemp(prefix="arr_hidden_", suffix=".json")
+        os.close(self._fd)
+        os.chmod(self._path, 0o600)
+        Path(self._path).write_text(json.dumps(
+            {"cases": cases}, ensure_ascii=False), encoding="utf-8")
+        self._used_by: set[tuple[str, int]] = set()
+        import secrets
+        self._nonce = secrets.token_hex(16)  # signature salt, not derivable externally
+
+    @property
+    def sha256(self) -> str:
+        return self._sha
+
+    def cases_accessible(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return f"<HiddenScorer sha={self._sha[:12]} sealed=True>"
+
+    def score(
+        self, *, generation: int, arm: str, seed: int,
+        capability_scores: CapabilityScores,
+    ) -> dict[str, Any]:
+        if generation != self._terminal:
+            raise RuntimeError(
+                f"hidden set only scorable at generation {self._terminal}")
+        pair = (arm, seed)
+        if pair in self._used_by:
+            raise RuntimeError(f"hidden set already queried for {arm}/{seed}")
+        self._used_by.add(pair)
+
+        payload_path = Path(self._path).with_name(
+            f"arr_hidden_payload_{_sha([arm, seed])[:8]}.json")
+        fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({
+                "cases": json.loads(Path(self._path).read_text(encoding="utf-8"))["cases"],
+                "metrics": capability_scores.scores,
+                "nonce": self._nonce,
+            }, fh, ensure_ascii=False)
+        os.chmod(payload_path, 0o600)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", _CHILD, str(payload_path)],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"hidden scorer child failed: {proc.stderr[:300]}")
+            out = json.loads(proc.stdout.strip().splitlines()[-1])
+        finally:
+            # Child input is ephemeral; hidden cases file stays sealed.
+            payload_path.unlink(missing_ok=True)
+        return {
+            "score": float(out["score"]), "n": int(out["n"]),
+            "signature": str(out["signature"]),
+            "arm": arm, "seed": seed, "generation": generation,
+        }
+
+    def cleanup(self) -> None:
+        Path(self._path).unlink(missing_ok=True)

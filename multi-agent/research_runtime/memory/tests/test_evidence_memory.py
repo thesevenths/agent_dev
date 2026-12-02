@@ -115,6 +115,7 @@ class TestBM25Retrieval:
         store.add(KnowledgeItem(
             item_id="k1", entity_kind="ScientificFinding",
             claim="method works", origin="EXPERIMENT", state="SUPPORTED",
+            validator_evidence_sha="validated",
             counterevidence=("counterexample X",)))
         assert len(BM25Retriever(store).retrieve(query="method")) == 1
         assert BM25Retriever(store).retrieve(

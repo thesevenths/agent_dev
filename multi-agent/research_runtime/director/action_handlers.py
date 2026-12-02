@@ -103,6 +103,18 @@ def _base(decision: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_failed_engine_result(out: Any, label: str) -> dict[str, Any]:
+    """A failed engine run must NEVER be recorded as an executed result."""
+    if not isinstance(out, dict):
+        raise ActionUnavailableError(f"{label} returned no structured result")
+    status = str(out.get("status", "")).upper()
+    if status in ("FAILED", "ERROR", "CRASH") or out.get("failures"):
+        raise ActionUnavailableError(
+            f"{label} reported failure ({status or out.get('failures')}); "
+            "not recording success")
+    return out
+
+
 def _require_text(decision: dict[str, Any], field: str, action: str) -> str:
     value = str(decision.get(field, "") or "").strip()
     if not value:
@@ -289,8 +301,8 @@ def handler_discover_new_theory(ctx: HandlerContext, d: dict[str, Any]) -> dict[
 
 def handler_verify_finding(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
     fn = ctx.require("engine")
-    out = fn(d)
-    if not isinstance(out, dict) or "metrics" not in out:
+    out = _reject_failed_engine_result(fn(d), "verification engine")
+    if "metrics" not in out:
         raise ActionUnavailableError("verification engine returned no metrics")
     if not out.get("independent", False):
         raise ActionUnavailableError(
@@ -307,8 +319,8 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
     target = str(changes.get("target_domain", "") or "").strip()
     if not target:
         raise ActionUnavailableError("TRANSFER requires target_domain")
-    out = fn(d)
-    if not isinstance(out, dict) or "metrics" not in out:
+    out = _reject_failed_engine_result(fn(d), "target-domain engine")
+    if "metrics" not in out:
         raise ActionUnavailableError("target-domain engine returned no metrics")
     return ctx.store("TransferResult").append({
         **_base(d), "target_domain": target, "metrics": out["metrics"],

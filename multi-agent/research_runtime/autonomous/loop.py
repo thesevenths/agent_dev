@@ -64,13 +64,35 @@ class ResearchState:
         writes = result.payload.get("writes", "")
         p = result.payload.get("result", {})
         if writes == "research_question":
-            q = str(p.get("question") or decision.target_question)
-            if q:
-                self.current_question = q
+            # Real discovery report: select ranked question candidates;
+            # never fall back to echoing the raw prompt as a "discovery".
+            report = p.get("report") or {}
+            selected = set(report.get("selected_question_ids", ()) or ())
+            candidates = report.get("candidates", ()) or ()
+            chosen = [c for c in candidates if c.get("question_id") in selected]
+            if chosen:
+                self.current_question = str(chosen[0].get("question", ""))
+                self.analysis_results.append({
+                    "kind": "question_discovery",
+                    "decision_id": decision.decision_id,
+                    "content": report,
+                })
+            elif p.get("question"):
+                self.current_question = str(p["question"])
         elif writes == "hypothesis":
-            h = str(p.get("hypothesis") or decision.target_question)
-            if h:
-                self.hypotheses.append(h)
+            # Structured hypotheses from the real discovery engine.
+            specs = p.get("hypotheses", ()) or ()
+            if specs:
+                for s in specs:
+                    claim = str(s.get("claim", ""))
+                    if claim:
+                        self.hypotheses.append(claim)
+                self.analysis_results.append({
+                    "kind": "hypothesis", "decision_id": decision.decision_id,
+                    "content": list(specs),
+                })
+            elif p.get("hypothesis"):
+                self.hypotheses.append(str(p["hypothesis"]))
         elif writes == "experiment_result":
             self.completed_experiments.append(p)
         elif writes == "counterexample":
@@ -108,10 +130,25 @@ class ResearchState:
                     "content": tv,
                 })
         elif writes == "theory":
-            theory = str(p.get("theory") or decision.target_question)
-            if theory:
-                self.theories.append(theory)
-                self.theory_changes.append(theory)
+            # Competing theories with discriminating experiment -- the next
+            # Director decision must see BOTH the theories and the experiment.
+            theories = p.get("theories", ()) or ()
+            if theories:
+                for t in theories:
+                    self.theories.append(str(t.get("mechanism", t.get("name", ""))))
+                self.analysis_results.append({
+                    "kind": "competing_theories",
+                    "decision_id": decision.decision_id,
+                    "content": {
+                        "theories": list(theories),
+                        "discriminating_experiment": p.get("discriminating_experiment", {}),
+                    },
+                })
+            else:
+                theory = str(p.get("theory") or decision.target_question)
+                if theory:
+                    self.theories.append(theory)
+                    self.theory_changes.append(theory)
         elif writes == "verification":
             self.analysis_results.append({
                 "kind": "verification", "decision_id": decision.decision_id,
@@ -279,6 +316,20 @@ def run_autonomous_research(
     memory = ResearchMemoryStore(root / "research_memory.jsonl")
     legacy = LegacyMemoryReader(root / "memory.jsonl")  # compat read only
     state = ResearchState(objective_id=spec.objective_id)
+    # §9: restore FULL research state, not just budget/turn.
+    state_path = root / "research_state.json"
+    if state_path.exists() and options.get("resume_budget", True):
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            if saved.get("objective_id") == spec.objective_id:
+                for field_name in ("current_question", "hypotheses", "theories",
+                                   "completed_experiments", "counterexamples",
+                                   "confounders", "failures", "decision_history",
+                                   "analysis_results", "theory_changes", "turn"):
+                    if field_name in saved:
+                        setattr(state, field_name, saved[field_name])
+        except (ValueError, OSError, TypeError):
+            pass  # corrupt state must not crash; ledger is still authoritative
 
     from ..director.action_handlers import HandlerContext
     from ..discovery_engine import DISCOVERY_HANDLERS, DiscoveryContext
@@ -347,16 +398,24 @@ def run_autonomous_research(
 
     while not spec.resource_budget.exhausted() and turns < max_turns:
         # Unified memory: ResearchMemoryStore is the single source of truth.
-        mem_items = memory.retrieve(
-            domain=spec.research_domain or None,
-            question=state.current_question,
-            theory=" ".join(state.theories),
+        from ..memory import BM25Retriever
+        query = " ".join([state.current_question] + state.theories[-3:])
+        retrieved = BM25Retriever(memory).retrieve(
+            query=query, domain=spec.research_domain or None,
+            applicability=spec.research_domain or None,
+            limit=6,
+        )
+        # Give the Director the ACTUAL retrieved evidence content + IDs,
+        # not just filenames. Counterevidence and failures are included.
+        memory_excerpts = tuple(
+            f"[{i.item_id}|{i.state}|{i.entity_kind}] {i.claim[:180]}"
+            f"{' COUNTER:' + ';'.join(i.counterevidence)[:120] if i.counterevidence else ''}"
+            for i, _ in retrieved
         )
         legacy_items = legacy.retrieve(
             objective_id=spec.objective_id, questions=[state.current_question])
-        memory_excerpts = tuple(
-            f"{i.entity_kind}:{i.claim[:150]}" for i in mem_items[:5]
-        ) + tuple(str(x.get("action", ""))[:120] for x in legacy_items[:3])
+        memory_excerpts += tuple(
+            str(x.get("action", ""))[:120] for x in legacy_items[:3])
 
         evidence_files = sorted(evidence_dir.glob("*.json"))
         evidence_excerpts = tuple(p.stem for p in evidence_files[-5:])
@@ -526,6 +585,8 @@ def run_autonomous_research(
         budget_ledger.append(row)
         with budget_ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        state_path.write_text(json.dumps(
+            state.to_dict(), ensure_ascii=False, sort_keys=True), encoding="utf-8")
 
         if decision.selected_action is ResearchAction.STOP_RESEARCH \
                 and result.status == "EXECUTED":

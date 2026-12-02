@@ -88,7 +88,8 @@ class TestMemoryAndEvaluationIntegration:
         store.add(KnowledgeItem(
             item_id="f1", entity_kind="ScientificFinding",
             claim="method works", origin="EXPERIMENT",
-            state="SUPPORTED", provenance=prov))
+            state="SUPPORTED", provenance=prov,
+            validator_evidence_sha="test_validated"))
         assert store.retrieve()[0].state == "SUPPORTED"
 
         # Even with grounded memory, no independent review -> science stays INCONCLUSIVE
