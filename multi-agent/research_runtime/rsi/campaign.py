@@ -232,6 +232,10 @@ def run_recursive_harness_rsi_campaign(
     cfg = config or CampaignConfig()
     out = Path(root)
     out.mkdir(parents=True, exist_ok=True)
+    # P1-3: signing key needed for hidden task envelopes; resolved once,
+    # outside the generation loop so the final verdict can see it.
+    from ..memory.receipt_signer import signer_from_env_or_none
+    env_signer = signer_from_env_or_none("ARR_HIDDEN_HMAC_KEY")
     # P0-C: hidden cases go into a process-isolated scorer; no evaluator,
     # improver or Director gets a case reference.
     # §3.6: hidden tasks and their thresholds must be FROZEN before the
@@ -245,7 +249,10 @@ def run_recursive_harness_rsi_campaign(
         raise ValueError(
             "hidden tasks must declare an explicit metric and threshold; "
             f"malformed: {malformed_hidden}")
-    hidden = HiddenScorer(hidden_tasks, cfg.terminal_generation or 0)
+    # P1-8: stable, root-scoped query ledger survives process restarts.
+    hidden = HiddenScorer(
+        hidden_tasks, cfg.terminal_generation or 0,
+        ledger_path=out / "hidden_query_ledger.jsonl")
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
     arr_runner_calls = [0]  # mutable counter; mutated at terminal scoring
@@ -493,14 +500,20 @@ def run_recursive_harness_rsi_campaign(
             if gen == cfg.terminal_generation:
                 # P0-E: run ARR on the ACTUAL hidden tasks (prompt only, no
                 # answer/rubric), then score the real research bundle.
-                if hidden_arr_runner is not None:
-                    from .hidden_arr_runner import HiddenTask, run_hidden_task
+                if hidden_arr_runner is not None and env_signer is not None:
+                    from .hidden_arr_runner import (
+                        HiddenTask, run_hidden_task, issue_envelope)
                     for seed in cfg.seeds:
                         bundles = []
                         for h in hidden_tasks:
                             task = HiddenTask.from_config(h)
+                            envelope = issue_envelope(
+                                task, str(out.resolve()), env_signer,
+                                f"{seed}:{task.task_id}:{_sha(hidden_tasks)[:12]}")
                             bundle = run_hidden_task(
-                                hidden_arr_runner, task, final_harness, seed)
+                                hidden_arr_runner, task, final_harness, seed,
+                                envelope=envelope, signer=env_signer,
+                                campaign_id=str(out.resolve()))
                             if bundle is None:
                                 continue
                             scored = hidden.score_bundle(
@@ -689,11 +702,15 @@ def run_recursive_harness_rsi_campaign(
     # §3.1 / directive-1: a harness-only evaluator does NOT measure ARR's
     # research capability. Without a real arr_runner, capability verdicts
     # must stay INCONCLUSIVE -- no harness score laundering.
-    arr_ran = (hidden_arr_runner is not None) or (
+    hidden_bundle_eval = hidden_arr_runner is not None and env_signer is not None
+    arr_ran = hidden_bundle_eval or (
         arr_runner is not None and arr_runner_calls[0] > 0)
     result.verdicts["EVALUATION_BASIS"] = (
-        "arr_hidden_research_bundle" if hidden_arr_runner is not None
+        "arr_hidden_research_bundle" if hidden_bundle_eval
         else "arr_research_run" if arr_ran else "harness_only")
+    if hidden_arr_runner is not None and not hidden_bundle_eval:
+        # P1-3: a hidden runner without a signing key is NOT a hidden eval.
+        result.verdicts["HIDDEN_EVALUATION"] = "INCONCLUSIVE"
     result.verdicts["ARR_RUNNER_CALLS"] = arr_runner_calls[0]
     if not arr_ran:
         for claim in ("RECURSIVE_IMPROVER_IMPROVEMENT", "RECURSIVE_VS_HARNESS_CAUSAL",

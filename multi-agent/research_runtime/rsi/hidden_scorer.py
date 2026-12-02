@@ -57,7 +57,10 @@ class HiddenScorer:
     path. The parent reads back a numeric score and signature.
     """
 
-    def __init__(self, cases: list[dict[str, Any]], terminal_generation: int):
+    def __init__(
+        self, cases: list[dict[str, Any]], terminal_generation: int, *,
+        ledger_path: str | Path | None = None,
+    ):
         self._sha = _sha(cases)
         self._terminal = terminal_generation
         self._fd, self._path = tempfile.mkstemp(prefix="arr_hidden_", suffix=".json")
@@ -70,8 +73,13 @@ class HiddenScorer:
         self._nonce = secrets.token_hex(16)  # signature salt, not derivable externally
         # P1-4/5/8: one shared, PERSISTENT query registry across both scoring
         # entry points. Survives process restart; key = (gen, arm, task, seed).
-        self._ledger_path = Path(self._path).with_name(
-            f"arr_hidden_queries_{self._nonce[:8]}.jsonl")
+        # P1-8: persistence is OWNER-SCOPED. The campaign passes a stable,
+        # root-scoped ledger_path so a restarted process sees the same registry.
+        # Standalone/test instances get an isolated ledger (nonce-salted) so
+        # independent evaluations cannot poison one another's query history.
+        self._ledger_path = (Path(ledger_path) if ledger_path is not None
+                             else Path(self._path).with_name(
+                                 f"arr_hidden_queries_{self._nonce[:8]}.jsonl"))
         self._used_queries: set[tuple[int, str, str, int]] = set()
         if self._ledger_path.exists():
             for line in self._ledger_path.read_text(encoding="utf-8").splitlines():

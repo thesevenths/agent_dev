@@ -66,13 +66,15 @@ Modified/created (all under `research_runtime/`):
 2. **Multi-hidden-task statistical PASS**: single hidden task yields n=1 → INCONCLUSIVE; a genuine multi-task PASS path (per-(task,seed) pairing) is not implemented. Honest INCONCLUSIVE, not a fake PASS.
 3. **Trust-root limits**: HMAC keys come from env (`ARR_RECEIPT_HMAC_KEY`, `ARR_HIDDEN_HMAC_KEY`). A process able to read the environment can forge. This is a software trust boundary, not hardware; reports do not claim unforgeability against a compromised host.
 4. Legacy evidence without `evaluation_contract_sha256` is rejected (migration = not certifiable), as required by §4 acceptance.
+5. **Legacy budget/state migration**: pre-f6bfc9c ledgers lack `seq/objective_id/spec_sha256` and pre-f6bfc9c `research_state.json` lacks `spec_sha256`; they are fail-closed and cannot auto-resume (CORRUPT/RESUME_BLOCKED). This is an explicit migration break, not accidental data loss: original files are left untouched and must be re-baselined/re-verified before resuming.
+6. Hidden query-ledger persistence is OWNER-SCOPED: `run_recursive_harness_rsi_campaign` passes a stable root-scoped `hidden_query_ledger.jsonl`; standalone scorer instances use an isolated ledger so independent evaluations cannot poison each other. Signature keys (`ARR_HIDDEN_HMAC_KEY`) are required for real hidden dispatch; without one the verdict is INCONCLUSIVE, never a fake PASS.
 
 ## 7. Verdicts
 
 - **Engineering correctness**: PASS — 284 tests green, compile clean, reviewed diffs.
 - **Evidence integrity**: PARTIAL — path/contract binding enforced; raw metrics still re-read from a self-persisted raw file (A-2 external-evaluator gap from prior audit remains BLOCKED pending trusted evaluator).
 - **Memory trustworthiness**: PARTIAL — HMAC + manifest re-verification + replay protection; bounded by env-key trust.
-- **Hidden evaluation integrity**: PASS (structural) — envelope identity, unified persistent registry, HMAC scores, content-based scientific criteria.
+- **Hidden evaluation integrity**: PASS (structural) when `ARR_HIDDEN_HMAC_KEY` is configured — campaign issues a signed envelope, dispatch verifies task_id+question exactly, root-scoped query ledger persists across processes, scores are HMAC-signed, scientific criteria are content-based. Without the key, the hidden dimension is INCONCLUSIVE (no fake PASS).
 - **Resume/budget correctness**: PASS — multi-restart chain + objective isolation + state machine verified.
 - **Scientific capability verdict**: **INCONCLUSIVE** — no real engine E2E; no independent blind panel for subjective metrics.
 

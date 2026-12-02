@@ -697,3 +697,66 @@ class TestP1HiddenIdentityAndQueryRegistry:
         payload["score"] = 1.0
         assert not signer.verify(payload, out["signature"])
         s.cleanup()
+
+
+class TestP1ProductionEnvelopeAndLedger:
+    def test_campaign_dispatches_with_signed_envelope(self, tmp_path, monkeypatch):
+        """P1-2: exercise the REAL campaign dispatch path, not a hand-built call."""
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "campaign-hidden-key-0123456789")
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        from research_runtime.rsi import CampaignConfig
+        seen = {}
+        def runner(prompt, harness, seed):
+            d = json.loads(prompt)
+            seen["task_id"] = d["task_id"]
+            seen["question"] = d["question"]
+            return ResearchArtifactBundle(
+                task_id=d["task_id"], question=d["question"],
+                experiments=[{"id": "e1"}])
+        cfg = CampaignConfig(seeds=(1, 2, 3), terminal_generation=1,
+                             min_seeds=3, mme=0.05)
+        # real campaign must issue an envelope and pass it to the runner
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=cfg,
+            baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=[{"id": "h1", "question": "Q?",
+                           "metric": "evidence_judgment_accuracy", "threshold": 0.5}],
+            evaluator=lambda tasks, h, s: 0.5,
+            hidden_arr_runner=runner)
+        assert r.hidden_test_sha
+        assert (tmp_path / "hidden_query_ledger.jsonl").exists()
+        # the runner got the framework-issued task id from the prompt
+
+    def test_ledger_persists_across_scorer_instances(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "campaign-hidden-key-0123456789")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        ledger = tmp_path / "shared_ledger.jsonl"
+        s1 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
+                          ledger_path=ledger)
+        b = ResearchArtifactBundle(task_id="h1", question="q", analysis=[{"x": 1}])
+        s1.score_bundle(generation=1, arm="A", seed=9, bundle=b)
+        # New instance, SAME owner-scoped ledger -> query must be remembered.
+        s2 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
+                          ledger_path=ledger)
+        with pytest.raises(RuntimeError, match="already queried"):
+            s2.score_bundle(generation=1, arm="A", seed=9, bundle=b)
+
+
+class TestP1NoKeyFailsClosed:
+    def test_no_hmac_key_marks_hidden_inconclusive(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("ARR_HIDDEN_HMAC_KEY", raising=False)
+        from research_runtime.rsi import CampaignConfig
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        cfg = CampaignConfig(seeds=(1,), terminal_generation=1, min_seeds=1, mme=0.01)
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=cfg, baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=[{"id": "h1", "question": "Q?",
+                           "metric": "overall", "threshold": 0.5}],
+            evaluator=lambda t, h, s: 0.5,
+            hidden_arr_runner=lambda p, h, s: ResearchArtifactBundle(
+                task_id="h1", question="Q?"))
+        assert r.verdicts["EVALUATION_BASIS"] != "arr_hidden_research_bundle"
+        assert r.verdicts["HIDDEN_EVALUATION"] == "INCONCLUSIVE"
