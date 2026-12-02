@@ -104,11 +104,13 @@ def build_knowledge_from_m2(m2_cases: list[dict[str, Any]],
             before_after={"before": 1.0, "after": 1.0 - s["mean"]},
             confidence=min(0.95, max(0.5, s["mean"])),
             verification_status="GT_LEAKED_M2_ORACLE",
-            limitations=["target arm was injected with ground-truth cause "
-                         "and oracle intervention table; cannot support "
-                         "scientific transfer or generalization claims"],
+            limitations=[
+                "target arm was injected with ground-truth cause and oracle "
+                "intervention table; cannot support scientific transfer or "
+                "generalization claims",
+                "transfer to Reacher must be re-verified in M3",
+            ],
             applicability="dynamics-model failure via registered intervention",
-            limitations=["transfer to Reacher must be re-verified in M3"],
         ))
     return items
 
