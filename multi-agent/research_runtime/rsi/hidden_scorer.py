@@ -92,7 +92,7 @@ class HiddenScorer:
         self._used_by.add(pair)
 
         payload_path = Path(self._path).with_name(
-            f"arr_hidden_payload_{_sha([arm, seed])[:8]}.json")
+            f"arr_hidden_payload_{self._nonce[:8]}_{_sha([arm, seed])[:8]}.json")
         fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump({
@@ -118,6 +118,56 @@ class HiddenScorer:
             "signature": str(out["signature"]),
             "arm": arm, "seed": seed, "generation": generation,
         }
+
+    def score_bundle(
+        self, *, generation: int, arm: str, seed: int,
+        bundle: Any,
+    ) -> dict[str, Any]:
+        """P0-E: score a REAL ARR research artifact bundle against the
+        frozen rubric. Never scores self-reported capability numbers.
+        """
+        if generation != self._terminal:
+            raise RuntimeError(
+                f"hidden set only scorable at generation {self._terminal}")
+        pair = (arm, seed)
+        if pair in self._used_by:
+            raise RuntimeError(f"hidden set already queried for {arm}/{seed}")
+        self._used_by.add(pair)
+        cases = json.loads(Path(self._path).read_text(encoding="utf-8"))["cases"]
+        data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
+        # Deterministic rubric: each case checks a frozen structural/scientific
+        # property of the REAL research bundle. No LLM self-score is consulted.
+        scores = []
+        for c in cases:
+            key = str(c.get("check", ""))
+            threshold = c.get("threshold")
+            value = self._rubric_value(key, data)
+            if value is None or threshold is None:
+                scores.append(0.0)
+            else:
+                scores.append(1.0 if float(value) >= float(threshold) else 0.0)
+        mean = sum(scores) / len(scores) if scores else 0.0
+        return {
+            "score": mean, "n": len(scores), "arm": arm, "seed": seed,
+            "generation": generation,
+            "bundle_sha256": getattr(bundle, "sha256", ""),
+            "signature": hashlib.sha256(json.dumps(
+                {"score": mean, "n": len(scores)}, sort_keys=True).encode()).hexdigest(),
+        }
+
+    @staticmethod
+    def _rubric_value(check: str, data: dict[str, Any]) -> float | None:
+        """Frozen rubric checks on artifact content (not self-scores)."""
+        checks = {
+            "questions_found": lambda d: len(d.get("questions_found", [])),
+            "hypotheses": lambda d: len(d.get("hypotheses", [])),
+            "theories": lambda d: len(d.get("theories", [])),
+            "experiments": lambda d: len(d.get("experiments", [])),
+            "evidence_refs": lambda d: len(d.get("evidence_refs", [])),
+            "analysis": lambda d: len(d.get("analysis", [])),
+        }
+        fn = checks.get(check)
+        return float(fn(data)) if fn else None
 
     def cleanup(self) -> None:
         Path(self._path).unlink(missing_ok=True)

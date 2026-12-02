@@ -86,6 +86,49 @@ class TestPairedGate:
         assert gate.decision == "REJECT"
         assert "MME" in gate.reason
 
+    def test_task_grouped_counts_tasks_not_seeds(self):
+        """P0-G1: 3 tasks x 3 seeds must not be counted as n=9."""
+        deltas_by_task = {
+            "t1": (0.4, 0.3, 0.2),
+            "t2": (0.2, 0.1, 0.0),
+            "t3": (0.1, 0.0, -0.1),
+        }
+        samples = [
+            PairedSample(task, seed, 0.5, 0.5 + d)
+            for task, ds in deltas_by_task.items()
+            for seed, d in zip((1, 2, 3), ds)
+        ]
+        # The old per-pair semantics spuriously PROMOTE on n=9.
+        assert paired_promotion_gate(
+            samples, mme=0.10, min_seeds=3).decision == "PROMOTE"
+        # The correct independent-unit semantics reject on n=3.
+        grouped = paired_promotion_gate(
+            samples, mme=0.10, min_seeds=3, group_by_task=True)
+        assert grouped.n == 3
+        assert grouped.decision == "REJECT"
+
+    def test_task_grouped_single_task_cannot_promote(self):
+        """P0-G1: many seeds of ONE task are repeated measures, not n."""
+        samples = [PairedSample("only-task", s, 0.5, 0.7) for s in (1, 2, 3, 4, 5)]
+        assert paired_promotion_gate(
+            samples, mme=0.10, min_seeds=3).decision == "PROMOTE"
+        grouped = paired_promotion_gate(
+            samples, mme=0.10, min_seeds=3, group_by_task=True)
+        assert grouped.n == 1
+        assert grouped.decision == "INSUFFICIENT_POWER"
+
+    def test_task_grouped_requires_min_seeds_per_task(self):
+        """P0-G1: a task with fewer than min_seeds measures is not a unit."""
+        samples = [
+            PairedSample(f"t{i}", seed, 0.5, 0.8)
+            for i in (1, 2, 3) for seed in (1, 2)
+        ]
+        grouped = paired_promotion_gate(
+            samples, mme=0.10, min_seeds=3, group_by_task=True)
+        assert grouped.n == 0
+        assert grouped.decision == "INSUFFICIENT_POWER"
+        assert "task(s) had < 3 seeds" in grouped.reason
+
 
 class TestImproverVersioning:
     def test_hash_change_without_spec_change_is_no_change(self):
@@ -212,10 +255,28 @@ class TestPairedSampleIntegrity:
 
     def test_no_modulo_duplicate_samples(self, tmp_path):
         r = _run(tmp_path)
-        # 1 promotion task x 3 seeds -> exactly 3 real (task,seed) pairs
+        # 1 promotion task x 3 seeds -> 3 real (task,seed) pairs, but only
+        # ONE independent unit after P0-G1 task aggregation.
         pr = [x for x in r.paired_results if x["arm"] == "HARNESS_OPTIMIZATION"]
-        assert all(x["n"] == 3 for x in pr)
+        assert all(x["n"] == 1 for x in pr)
         assert all(x["distinct_seeds"] == 3 for x in pr)
+
+    def test_single_task_cannot_promote_even_with_large_seed_gain(self, tmp_path):
+        """P0-G1 campaign regression: n must be tasks, not seeds."""
+        def strong_gain(tasks, harness, seed):
+            return 0.5 + (0.3 if harness.get("score") == 0.8 else 0)
+
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, baseline_harness={"score": 0.5},
+            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}],
+            evaluator=strong_gain,
+        )
+        pr = [x for x in r.paired_results if x["arm"] == "HARNESS_OPTIMIZATION"]
+        assert pr, "expected at least one paired gate result"
+        assert all(x["n"] == 1 for x in pr)
+        assert all(x["decision"] == "INSUFFICIENT_POWER" for x in pr)
+        assert all(p["decision"] != "PROMOTED" for p in r.strategy_promotions)
 
 
 class TestFalsePositiveChannelsClosed:
@@ -227,7 +288,7 @@ class TestFalsePositiveChannelsClosed:
         def ev(tasks, harness, seed):
             base = harness.get("score", 0.5)
             improved = harness.get("regularisation_step", 0) > 0
-            is_promo = any(t.get("id") == "p1" for t in tasks)
+            is_promo = any(str(t.get("id", "")).startswith("p") for t in tasks)
             if is_promo:
                 return base + (0.3 if improved else 0)
             # Child strategy changes on evolution tasks: +1e-4 on seed 1 only.
@@ -237,7 +298,8 @@ class TestFalsePositiveChannelsClosed:
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path,
             baseline_harness={"score": 0.5},
-            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            evolution_tasks=[{"id": f"e{i}"} for i in range(1, 4)],
+            promotion_tasks=[{"id": f"p{i}"} for i in range(1, 4)],
             hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}], evaluator=ev,
             improver_spec=ImproverSpec(rules=("regularisation_tune",)),
         )
@@ -252,7 +314,7 @@ class TestFalsePositiveChannelsClosed:
         def ev(tasks, harness, seed):
             base = harness.get("score", 0.5)
             tid = tasks[0].get("id") if tasks else ""
-            if tid == "p1":
+            if tid.startswith("p"):
                 return base + 0.5  # promotion gate passes
             if tid == "h1":
                 # 1e-9 on hidden -- old bare > comparison passed this.
@@ -262,7 +324,8 @@ class TestFalsePositiveChannelsClosed:
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path,
             baseline_harness={"score": 0.5},
-            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            evolution_tasks=[{"id": f"e{i}"} for i in range(1, 4)],
+            promotion_tasks=[{"id": f"p{i}"} for i in range(1, 4)],
             hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}], evaluator=ev,
             improver_spec=ImproverSpec(rules=("experience_context",)),
         )
@@ -278,7 +341,14 @@ class TestFalsePositiveChannelsClosed:
                 base += 0.2
             return base + 0.01 * seed
 
-        r = _run(tmp_path, evaluator=strong_gain)
+        # P0-G1: >=3 INDEPENDENT tasks are required for statistical power;
+        # seeds of a single task are repeated measurements, not extra n.
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, baseline_harness={"score": 0.5},
+            evolution_tasks=[{"id": f"e{i}"} for i in range(1, 4)],
+            promotion_tasks=[{"id": f"p{i}"} for i in range(1, 4)],
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}],
+            evaluator=strong_gain)
         rsi = [p for p in r.strategy_promotions if p["arm"] == "RECURSIVE_RSI"]
         assert any(p["strategy_diff"] and
                    p["strategy_diff"]["kind"] == "STRATEGY_CHANGED"
@@ -332,9 +402,12 @@ class TestThirdRoundRSIRegressions:
         def runner(harness, seed, arm):
             return _Run(strong=(arm == "RECURSIVE_RSI"))
 
+        # P0-G1: use 3 independent tasks in each set; one task x 3 seeds is
+        # n=1 after task aggregation and cannot support a promotion.
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path, baseline_harness={"score": 0.5},
-            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            evolution_tasks=[{"id": f"e{i}"} for i in range(1, 4)],
+            promotion_tasks=[{"id": f"p{i}"} for i in range(1, 4)],
             hidden_tasks=[{"id": "h1", "metric": "question_discovery_quality",
                            "threshold": 0.1}],
             evaluator=ideal, arr_runner=runner)
@@ -419,3 +492,33 @@ class TestNoHarnessLaundering:
         assert r.verdicts["CAPABILITY_EVALUATION"] == "BLOCKED"
         assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
         assert r.verdicts["RECURSIVE_VS_HARNESS_CAUSAL"] == "INCONCLUSIVE"
+
+
+class TestHiddenTaskRealExecution:
+    def test_hidden_task_strips_answer_and_rubric(self):
+        from research_runtime.rsi.hidden_arr_runner import HiddenTask
+        t = HiddenTask.from_config({
+            "id": "h1", "question": "What causes X?",
+            "answer": "SECRET_ANSWER", "rubric": "SECRET_RUBRIC",
+            "threshold": 0.8})
+        prompt = t.prompt()
+        assert "What causes X?" in prompt
+        assert "SECRET_ANSWER" not in prompt and "SECRET_RUBRIC" not in prompt
+
+    def test_bundle_is_scored_not_self_report(self, tmp_path):
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        s = HiddenScorer([{"id": "h1", "check": "experiments", "threshold": 2}], 1)
+        bundle = ResearchArtifactBundle(
+            task_id="h1", question="q",
+            experiments=[{"id": "e1"}, {"id": "e2"}],
+            agent_self_score=1.0)  # self-score ignored
+        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=bundle)
+        assert out["score"] == 1.0
+        assert out["bundle_sha256"] == bundle.sha256
+        # Empty bundle with self-score 1.0 must score 0
+        s2 = HiddenScorer([{"id": "h1", "check": "experiments", "threshold": 2}], 1)
+        empty = ResearchArtifactBundle(task_id="h1", question="q", agent_self_score=1.0)
+        assert s2.score_bundle(generation=1, arm="A", seed=1,
+                               bundle=empty)["score"] == 0.0
+        s.cleanup(); s2.cleanup()

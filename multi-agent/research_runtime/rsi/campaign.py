@@ -221,6 +221,7 @@ def run_recursive_harness_rsi_campaign(
     improver: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None,
     improver_spec: ImproverSpec | None = None,
     arr_runner: Callable[[dict[str, Any], int, str], Any] | None = None,
+    hidden_arr_runner: Any | None = None,
 ) -> RSICampaignResult:
     """Run four arms with per-generation frozen harness and paired gates.
 
@@ -338,8 +339,11 @@ def run_recursive_harness_rsi_campaign(
                     reason=(f"only {len(distinct_seeds)} distinct seeds "
                             f"(need {cfg.min_seeds})"))
             else:
+                # P0-G1: seeds are repeated measurements of one task. Aggregate
+                # per task first so n is the number of INDEPENDENT tasks.
                 gate = paired_promotion_gate(
-                    samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+                    samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
+                    group_by_task=True)
             result.paired_results.append({
                 "arm": arm, "generation": gen, **gate.to_dict(),
                 "distinct_seeds": len(distinct_seeds),
@@ -425,8 +429,11 @@ def run_recursive_harness_rsi_campaign(
                             decision="INSUFFICIENT_POWER",
                             reason=f"only {len(distinct_child_seeds)} seeds")
                     else:
+                        # P0-G1: same task-grouped independent-unit rule for
+                        # the child improver's unseen-task evaluation.
                         child_gate = paired_promotion_gate(
-                            child_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+                            child_samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
+                            group_by_task=True)
                     n_effective = sum(
                         1 for s in child_samples if s.delta > 0)
                     child_eval = StrategyEvaluation(
@@ -484,38 +491,59 @@ def run_recursive_harness_rsi_campaign(
             final_harness = dict(state.harness)  # last promoted version
             final_harness_sha = _sha(final_harness)
             if gen == cfg.terminal_generation:
-                for seed in cfg.seeds:
-                    # The training evaluator sees only NON-hidden tasks.
-                    # The training evaluator only sees non-hidden tasks here.
-                    # When an ARR run evaluator is injected, its structured
-                    # capability vector is used instead of a single score.
-                    visible_tasks = [t for t in evolution_tasks
-                                     if t.get("id") not in
-                                     {h.get("id") for h in hidden_tasks}]
-                    if arr_runner is not None:
-                        # Real ARR research run -> structured capability
-                        # scores (no LLM self-scoring, no generic harness).
-                        arr_result = arr_runner(final_harness, seed, arm)
-                        arr_runner_calls[0] += 1
-                        obs = evaluate_arr_run(result=arr_result)
-                    else:
-                        observed = float(evaluator(
-                            visible_tasks, final_harness, seed))
-                        obs = CapabilityScores(scores={"overall": observed})
-                    # Hidden cases without an explicit metric probe the
-                    # aggregate capability; ensure 'overall' exists.
-                    if "overall" not in obs.scores:
-                        obs.scores["overall"] = obs.overall()
-                    scored = hidden.score(
-                        generation=gen, arm=arm, seed=seed,
-                        capability_scores=obs)
-                    terminal_hidden_scores[seed] = scored["score"]
-                    result.hidden_access_ledger.append({
-                        "arm": arm, "seed": seed, "generation": gen,
-                        "signature": scored["signature"],
-                        "final_harness_sha": final_harness_sha,
-                        "n": scored["n"],
-                    })
+                # P0-E: run ARR on the ACTUAL hidden tasks (prompt only, no
+                # answer/rubric), then score the real research bundle.
+                if hidden_arr_runner is not None:
+                    from .hidden_arr_runner import HiddenTask, run_hidden_task
+                    for seed in cfg.seeds:
+                        bundles = []
+                        for h in hidden_tasks:
+                            task = HiddenTask.from_config(h)
+                            bundle = run_hidden_task(
+                                hidden_arr_runner, task, final_harness, seed)
+                            if bundle is None:
+                                continue
+                            scored = hidden.score_bundle(
+                                generation=gen, arm=arm, seed=seed, bundle=bundle)
+                            bundles.append(scored)
+                        if bundles:
+                            terminal_hidden_scores[seed] = sum(
+                                b["score"] for b in bundles) / len(bundles)
+                            result.hidden_access_ledger.append({
+                                "arm": arm, "seed": seed, "generation": gen,
+                                "bundle_sha256": bundles[0]["bundle_sha256"],
+                                "final_harness_sha": final_harness_sha,
+                                "n": len(bundles),
+                            })
+                    # Do NOT also run the capability-threshold path: hidden
+                    # tasks must be scored from real ARR research artifacts.
+                else:
+                    for seed in cfg.seeds:
+                        # LEGACY capability-threshold path. Valid only for
+                        # protocol tests; EVALUATION_BASIS stays harness_only.
+                        visible_tasks = [t for t in evolution_tasks
+                                         if t.get("id") not in
+                                         {h.get("id") for h in hidden_tasks}]
+                        if arr_runner is not None:
+                            arr_result = arr_runner(final_harness, seed, arm)
+                            arr_runner_calls[0] += 1
+                            obs = evaluate_arr_run(result=arr_result)
+                        else:
+                            observed = float(evaluator(
+                                visible_tasks, final_harness, seed))
+                            obs = CapabilityScores(scores={"overall": observed})
+                        if "overall" not in obs.scores:
+                            obs.scores["overall"] = obs.overall()
+                        scored = hidden.score(
+                            generation=gen, arm=arm, seed=seed,
+                            capability_scores=obs)
+                        terminal_hidden_scores[seed] = scored["score"]
+                        result.hidden_access_ledger.append({
+                            "arm": arm, "seed": seed, "generation": gen,
+                            "signature": scored["signature"],
+                            "final_harness_sha": final_harness_sha,
+                            "n": scored["n"],
+                        })
 
             # ---- Records for every seed in this generation (frozen version) ----
             for seed in cfg.seeds:
@@ -655,9 +683,11 @@ def run_recursive_harness_rsi_campaign(
     # §3.1 / directive-1: a harness-only evaluator does NOT measure ARR's
     # research capability. Without a real arr_runner, capability verdicts
     # must stay INCONCLUSIVE -- no harness score laundering.
-    arr_ran = arr_runner is not None and arr_runner_calls[0] > 0
+    arr_ran = (hidden_arr_runner is not None) or (
+        arr_runner is not None and arr_runner_calls[0] > 0)
     result.verdicts["EVALUATION_BASIS"] = (
-        "arr_research_run" if arr_ran else "harness_only")
+        "arr_hidden_research_bundle" if hidden_arr_runner is not None
+        else "arr_research_run" if arr_ran else "harness_only")
     result.verdicts["ARR_RUNNER_CALLS"] = arr_runner_calls[0]
     if not arr_ran:
         for claim in ("RECURSIVE_IMPROVER_IMPROVEMENT", "RECURSIVE_VS_HARNESS_CAUSAL",

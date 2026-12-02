@@ -82,18 +82,37 @@ class PairedResult:
 
 def paired_promotion_gate(
     samples: list[PairedSample], *, mme: float = 0.10,
-    min_seeds: int = 3,
+    min_seeds: int = 3, group_by_task: bool = False,
 ) -> PairedResult:
-    """One decision from paired evidence. No single-seed promotion."""
-    n = len(samples)
+    """One decision from paired evidence. No single-seed promotion.
+
+    ``group_by_task=True`` enforces the independent-unit rule: seeds are
+    repeated measurements of the SAME task, so per-task deltas are averaged
+    first and ``n`` is the number of independent tasks, never the number of
+    (task, seed) pairs. A task measured on fewer than ``min_seeds`` seeds is
+    not a valid unit and is excluded. The default keeps the historical
+    per-pair semantics for API compatibility; production callers must opt in.
+    """
+    if group_by_task:
+        per_task: dict[str, list[float]] = {}
+        for s in samples:
+            per_task.setdefault(str(s.task_id), []).append(s.delta)
+        deltas = [_mean(ds) for ds in per_task.values()
+                  if len(ds) >= min_seeds]
+        dropped = len(per_task) - len(deltas)
+    else:
+        deltas = [s.delta for s in samples]
+        dropped = 0
+    n = len(deltas)
     if n < min_seeds:
+        extra = (f" ({dropped} task(s) had < {min_seeds} seeds)"
+                 if dropped else "")
         return PairedResult(
-            n=n, mean_delta=_mean([s.delta for s in samples]),
+            n=n, mean_delta=_mean(deltas),
             ci95_low=0.0, ci95_high=0.0, mme=mme, min_seeds=min_seeds,
             regressions=0, decision="INSUFFICIENT_POWER",
-            reason=f"n={n} < min_seeds={min_seeds}")
+            reason=f"n={n} independent units < min_seeds={min_seeds}{extra}")
 
-    deltas = [s.delta for s in samples]
     mean = _mean(deltas)
     std = _sample_std(deltas)
     se = std / math.sqrt(n) if n > 0 else 0.0
