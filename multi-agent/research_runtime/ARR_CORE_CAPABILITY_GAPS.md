@@ -30,16 +30,17 @@
 
 ## 3. 未接入生产的模块（协议已测，链路待接线）
 
-以下组件有真实实现和单元测试，但生产主循环尚未全部调用：
-- `EvidenceChain.verifier()` 可作为 `EvidenceValidator` 的 artifact_verifier
-  （目前 validator 在 `EvidenceMemory` 中默认无 verifier → fail-closed，
-  因此生产不会假晋升，但也不会自动晋升到 SUPPORTED/REPLICATED）
-- `execute_counterexperiment()`（P0-D 真实反例引擎）
-- `evaluate_transfer()`（P1 迁移判定）
-- `run_recursive_harness_rsi_campaign(arr_runner=...)` 的真实 ARR runner
-
-判定：这些是**保守边界**（不假阳性），不是功能缺失；
-在真实环境下联调时接线即可，且不降低任何门槛。
+上述缺口已在后续提交中全部接线（用户质问后核查修复）：
+- `EvidenceChain.bind_engine_execution()` 在 loop 里绑定真实 engine 输出，
+  `EvidenceValidator(evidence_chain.verifier())` 注入，SUPPORTED 可由真实工件晋升
+- `execute_counterexperiment()` 接入 `handler_search_counterexample`：无 engine
+  返回 ACTION_UNAVAILABLE，有 engine 才产生 CONFIRMED/NOT_CONFIRMED 并驱动决策
+- 混杂因素 handler 同样要求真实 engine 执行控制实验
+- `evaluate_transfer()` 在 `handler_transfer_to_new_domain` 中调用，要求 target
+  baseline + 显式 metric_name
+- RSI 无 `arr_runner` 时能力 verdict 强制 INCONCLUSIVE/BLOCKED，harness 分数不再
+  冒充 ARR 科研能力；`EVALUATION_BASIS` 依据实际调用次数而非仅注入
+- `evaluate_capability` 科学 PASS 必须 verifier 验证，布尔标志不再通过
 
 ## 4. 三轮审查的诚实结论
 
