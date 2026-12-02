@@ -139,7 +139,7 @@ class _HiddenHolder:
         self.__terminal = terminal_generation
         self.sha256 = _sha(cases)
         self.access_ledger: list[dict[str, Any]] = []
-        self._revealed_by_arm: set[str] = set()
+        self._revealed_by_pair: set[tuple[str, int]] = set()
 
     def evaluate_sealed(
         self, *, generation: int,
@@ -150,11 +150,12 @@ class _HiddenHolder:
             raise HiddenTestLeakageError(
                 f"hidden test set may only be evaluated at generation "
                 f"{self.__terminal}, not {generation}")
-        if arm in self._revealed_by_arm:
+        pair = (arm, seed)
+        if pair in self._revealed_by_pair:
             raise HiddenTestLeakageError(
-                f"hidden test set already revealed for arm {arm!r}; "
+                f"hidden test set already revealed for arm {arm!r} seed {seed}; "
                 "repeated querying is forbidden")
-        self._revealed_by_arm.add(arm)
+        self._revealed_by_pair.add(pair)
         self.access_ledger.append({
             "generation": generation, "harness_sha": _sha(harness),
             "seed": seed, "arm": arm, "action": "terminal_evaluation",
@@ -231,9 +232,13 @@ def run_recursive_harness_rsi_campaign(
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
 
-    # Default ImproverSpec; if a custom callable is injected we wrap it as a
-    # version-0 strategy but NEVER fabricate a "new version" from its hash.
-    base_spec = improver_spec or ImproverSpec()
+    # Default ImproverSpec has at least one REAL rule. With an empty spec the
+    # proposed harness equals the frozen harness (NO_CHANGE) forever, so
+    # RECURSIVE_RSI could never evolve by default -- a dead flagship path.
+    # If a custom callable is injected we wrap it but never fabricate a new
+    # version from its hash.
+    base_spec = improver_spec or ImproverSpec(
+        rules=("experience_context",), task_selector_policy="FIFO")
     if improver is not None:
         base_version = ImproverVersion(spec=base_spec, strategy=improver)
     else:
@@ -262,8 +267,15 @@ def run_recursive_harness_rsi_campaign(
                 state.improver.spec.task_selector_policy,
             )
 
-            baseline_scores = _evaluate_all_seeds(
-                frozen_current, ordered_promotion, cfg.seeds, evaluator)
+            # One score PER (task, seed) pair -- not one score per seed over a
+            # whole task list. The latter collapses n to 1 when there is a
+            # single promotion task, then the old modulo fallback fabricated
+            # duplicate "independent" samples and inflated n to min_seeds.
+            baseline_pairs = [
+                (t, seed, float(evaluator([t], frozen_current, seed)))
+                for t in ordered_promotion for seed in cfg.seeds
+            ]
+            baseline_scores = [x[2] for x in baseline_pairs]
 
             # Candidate harness proposed by the frozen Improver version.
             candidate_artifact = state.improver.propose(
@@ -278,34 +290,42 @@ def run_recursive_harness_rsi_campaign(
                 "STRATEGY_CHANGED" if candidate_sha != frozen_current_sha
                 else "NO_CHANGE")
 
-            candidate_scores = _evaluate_all_seeds(
-                candidate_harness, ordered_promotion, cfg.seeds, evaluator)
+            candidate_pairs = [
+                (t, seed, float(evaluator([t], candidate_harness, seed)))
+                for t in ordered_promotion for seed in cfg.seeds
+            ]
+            candidate_scores = [x[2] for x in candidate_pairs]
 
-            # Paired samples: same task index, same seed, two harnesses.
+            # Paired samples: identical (task instance, seed) evaluated under
+            # both harnesses. No modulo duplication -- that produced fake
+            # independent samples and let n reach min_seeds spuriously.
+            if len(baseline_pairs) != len(candidate_pairs):
+                raise RuntimeError("paired evaluation produced mismatched pair counts")
             samples = [
                 PairedSample(
-                    task_id=str(t.get("id", f"idx{i}")),
+                    task_id=str(bt.get("id", f"idx{i}")),
                     seed=seed,
-                    baseline_score=baseline_scores[i],
-                    candidate_score=candidate_scores[i],
+                    baseline_score=bscore,
+                    candidate_score=candidate_pairs[i][2],
                 )
-                for i, (t, seed) in enumerate(zip(ordered_promotion, cfg.seeds))
+                for i, (bt, seed, bscore) in enumerate(baseline_pairs)
             ]
-            # If fewer seeds than tasks, pair by seed index explicitly.
-            if len(samples) < cfg.min_seeds and len(cfg.seeds) >= cfg.min_seeds:
-                samples = [
-                    PairedSample(
-                        task_id="paired_seed",
-                        seed=seed,
-                        baseline_score=baseline_scores[i % len(baseline_scores)],
-                        candidate_score=candidate_scores[i % len(candidate_scores)],
-                    )
-                    for i, seed in enumerate(cfg.seeds)
-                ]
-            gate = paired_promotion_gate(
-                samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+            # "Never promote on a single random seed": require the SEED
+            # dimension itself to meet min_seeds, independent of task count.
+            distinct_seeds = {s.seed for s in samples}
+            if len(distinct_seeds) < cfg.min_seeds:
+                gate = PairedResult(
+                    n=len(samples), mean_delta=0.0, ci95_low=0.0,
+                    ci95_high=0.0, mme=cfg.mme, min_seeds=cfg.min_seeds,
+                    regressions=0, decision="INSUFFICIENT_POWER",
+                    reason=(f"only {len(distinct_seeds)} distinct seeds "
+                            f"(need {cfg.min_seeds})"))
+            else:
+                gate = paired_promotion_gate(
+                    samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
             result.paired_results.append({
                 "arm": arm, "generation": gen, **gate.to_dict(),
+                "distinct_seeds": len(distinct_seeds),
                 "baseline_harness_sha": frozen_current_sha,
                 "candidate_harness_sha": candidate_sha,
                 "harness_diff": harness_diff.to_dict(),
@@ -352,29 +372,51 @@ def run_recursive_harness_rsi_campaign(
                         generation=gen + 1, seed=cfg.seeds[0]).content
                     child_harness.pop("_applied_rules", None)
                     child_harness.pop("_spec_sha", None)
-                    child_scores = _evaluate_all_seeds(
-                        child_harness, evolution_tasks, cfg.seeds, evaluator)
-                    parent_scores = _evaluate_all_seeds(
-                        state.harness, evolution_tasks, cfg.seeds, evaluator)
-                    child_delta = _sha([round(s, 6) for s in child_scores])
-                    parent_delta = _sha([round(s, 6) for s in parent_scores])
+                    # Independent (task, seed) pairs for the CHILD strategy
+                    # evaluation, using the SAME paired gate as harness
+                    # promotion. No 1e-4 gain on 1/3 seeds can pass: MME, CI
+                    # and distinct-seed requirements all apply here.
+                    child_pairs = [
+                        (t, seed, float(evaluator([t], child_harness, seed)))
+                        for t in evolution_tasks for seed in cfg.seeds
+                    ]
+                    parent_pairs = [
+                        (t, seed, float(evaluator([t], state.harness, seed)))
+                        for t in evolution_tasks for seed in cfg.seeds
+                    ]
+                    child_samples = [
+                        PairedSample(
+                            task_id=str(bt.get("id", f"idx{i}")), seed=seed,
+                            baseline_score=bscore,
+                            candidate_score=child_pairs[i][2])
+                        for i, (bt, seed, bscore) in enumerate(parent_pairs)
+                    ]
+                    distinct_child_seeds = {s.seed for s in child_samples}
+                    if len(distinct_child_seeds) < cfg.min_seeds:
+                        child_gate = PairedResult(
+                            n=len(child_samples), mean_delta=0.0,
+                            ci95_low=0.0, ci95_high=0.0, mme=cfg.mme,
+                            min_seeds=cfg.min_seeds, regressions=0,
+                            decision="INSUFFICIENT_POWER",
+                            reason=f"only {len(distinct_child_seeds)} seeds")
+                    else:
+                        child_gate = paired_promotion_gate(
+                            child_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
                     n_effective = sum(
-                        1 for c, p in zip(child_scores, parent_scores) if c > p)
+                        1 for s in child_samples if s.delta > 0)
                     child_eval = StrategyEvaluation(
                         version_sha256=child.sha256,
-                        paired_deltas=tuple(
-                            c - p for c, p in zip(child_scores, parent_scores)),
-                        mean_delta=(sum(child_scores) - sum(parent_scores))
-                                   / len(cfg.seeds),
-                        ci95_low=0.0, ci95_high=0.0,
+                        paired_deltas=tuple(s.delta for s in child_samples),
+                        mean_delta=child_gate.mean_delta,
+                        ci95_low=child_gate.ci95_low,
+                        ci95_high=child_gate.ci95_high,
                         mme=cfg.mme,
                         effective_candidates=n_effective,
-                        evaluated_candidates=len(cfg.seeds),
+                        evaluated_candidates=len(child_samples),
                         independent_task_ids=tuple(
                             str(t.get("id", "")) for t in evolution_tasks),
-                        passed=(n_effective >= max(1, len(cfg.seeds) // 2)
-                                and child_delta != parent_delta),
-                        reason="independent evolution tasks",
+                        passed=(child_gate.decision == "PROMOTE"),
+                        reason=f"independent paired gate: {child_gate.reason}",
                     )
                     child.record_evaluation(child_eval)
                     arm_versions.append(child)
@@ -410,14 +452,15 @@ def run_recursive_harness_rsi_campaign(
                     "strategy_diff": strategy_diff.to_dict() if strategy_diff else None,
                 })
 
-            # ---- Hidden terminal: ONE sealed evaluation per arm/campaign ----
-            # The harness is frozen across all seeds in a generation, so one
-            # blinded evaluation is sufficient and repeated querying is banned.
-            terminal_hidden_score: float | None = None
+            # ---- Hidden terminal: ONE evaluation per (arm, seed) ----
+            # Different seeds are independent terminal runs, not repeated
+            # queries of one result. This gives a real n for the final gate.
+            terminal_hidden_scores: dict[int, float] = {}
             if gen == cfg.terminal_generation:
-                terminal_hidden_score = hidden.evaluate_sealed(
-                    generation=gen, evaluator=evaluator,
-                    harness=frozen_current, seed=cfg.seeds[0], arm=arm)
+                for seed in cfg.seeds:
+                    terminal_hidden_scores[seed] = hidden.evaluate_sealed(
+                        generation=gen, evaluator=evaluator,
+                        harness=frozen_current, seed=seed, arm=arm)
 
             # ---- Records for every seed in this generation (frozen version) ----
             for seed in cfg.seeds:
@@ -425,7 +468,7 @@ def run_recursive_harness_rsi_campaign(
                     evolution_tasks, frozen_current, seed))
                 promo_score = float(evaluator(
                     ordered_promotion, frozen_current, seed))
-                hidden_score = terminal_hidden_score
+                hidden_score = terminal_hidden_scores.get(seed)
                 result.records.append(GenerationRecord(
                     arm=arm, generation=gen, seed=seed,
                     harness_sha=frozen_current_sha,
@@ -448,30 +491,41 @@ def run_recursive_harness_rsi_campaign(
         result.improver_versions[arm] = [v.to_dict() for v in arm_versions]
 
     # ---- Verdicts (no false positives) ----
-    base_terminal = [
-        r.hidden_score for r in result.records
-        if r.arm == "STATIC_BASELINE"
-        and r.generation == cfg.terminal_generation
-        and r.hidden_score is not None
-    ]
-    base_mean = sum(base_terminal) / len(base_terminal) if base_terminal else 0.0
-
-    for arm in cfg.arms:
-        scores = [
-            r.hidden_score for r in result.records
-            if r.arm == arm and r.generation == cfg.terminal_generation
+    # Terminal hidden verdicts use the SAME paired gate: same hidden task,
+    # same seed, candidate arm vs STATIC_BASELINE. A bare 1e-9 delta can no
+    # longer be reported as IMPROVED/VALIDATED.
+    def _hidden_by_seed(arm_name: str) -> dict[int, float]:
+        return {
+            r.seed: r.hidden_score for r in result.records
+            if r.arm == arm_name
+            and r.generation == cfg.terminal_generation
             and r.hidden_score is not None
-        ]
-        if not scores:
+        }
+
+    base_hidden = _hidden_by_seed("STATIC_BASELINE")
+    for arm in cfg.arms:
+        arm_hidden = _hidden_by_seed(arm)
+        if not arm_hidden:
             result.verdicts[arm] = "BLOCKED"
             continue
-        arm_mean = sum(scores) / len(scores)
+        arm_mean = sum(arm_hidden.values()) / len(arm_hidden)
         if arm == "STATIC_BASELINE":
             result.verdicts[arm] = "PASS" if arm_mean > 0 else "INCONCLUSIVE"
-        elif arm_mean > base_mean:
-            result.verdicts[f"{arm}_EXECUTION"] = "IMPROVED"
-        else:
+            continue
+        common = sorted(set(arm_hidden) & set(base_hidden))
+        if len(common) < cfg.min_seeds:
             result.verdicts[f"{arm}_EXECUTION"] = "INCONCLUSIVE"
+            continue
+        final_samples = [
+            PairedSample(task_id="hidden_terminal", seed=s,
+                         baseline_score=base_hidden[s],
+                         candidate_score=arm_hidden[s])
+            for s in common
+        ]
+        final_gate = paired_promotion_gate(
+            final_samples, mme=cfg.mme, min_seeds=cfg.min_seeds)
+        result.verdicts[f"{arm}_EXECUTION"] = (
+            "IMPROVED" if final_gate.decision == "PROMOTE" else "INCONCLUSIVE")
 
     # HARNESS_OPTIMIZATION is reported separately from recursive capability.
     if result.verdicts.get("HARNESS_OPTIMIZATION_EXECUTION") == "IMPROVED":

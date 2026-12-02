@@ -85,9 +85,8 @@ class TestRealExecutionAndMemory:
         ev = tmp_path / "evidence" / "ev_prior.json"
         ev.parent.mkdir(parents=True, exist_ok=True)
         rec = {"decision_id": "prior", "result": {"hypothesis": "theory X"}}
-        import hashlib
-        rec["evidence_sha256"] = hashlib.sha256(json.dumps(
-            rec, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        from research_runtime.evidence_hash import seal_with_hash
+        rec = seal_with_hash(rec)
         ev.write_text(json.dumps(rec), encoding="utf-8")
 
         gen = MockGenerate([
@@ -151,9 +150,50 @@ class TestEvidenceResolution:
 
     def test_valid_evidence_resolved(self, tmp_path):
         rec = {"decision_id": "d1", "result": {"x": 1}}
-        rec["evidence_sha256"] = __import__("hashlib").sha256(json.dumps(
-            rec, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        from research_runtime.evidence_hash import seal_with_hash
+        rec = seal_with_hash(rec)
         (tmp_path / "ev2.json").write_text(json.dumps(rec), encoding="utf-8")
         resolved, issues = resolve_evidence_references(("ev2",), evidence_dir=tmp_path)
         assert len(resolved) == 1
         assert issues == []
+
+
+class TestEvidenceHashClosedLoop:
+    def test_runtime_written_evidence_is_verifiable(self, tmp_path):
+        """Writer and reader must agree on the hash; no silent skip."""
+        from research_runtime.director import MockGenerate, ResearchDirector, parse_decision, ActionRuntime
+        from research_runtime.director.action_handlers import HandlerContext
+
+        mock = MockGenerate([])
+        d = ResearchDirector(mock, ledger_dir=tmp_path / "ledger")
+        ev_dir = tmp_path / "evidence"
+        rt = ActionRuntime(
+            capabilities={}, director=d, evidence_dir=ev_dir,
+            remaining_budget=lambda: {"actions": 10, "experiments": 3},
+            frozen_contract_sha="s", resolved_evidence_count=lambda: 0,
+            handler_context=HandlerContext(artifacts_dir=ev_dir / "artifacts",
+                                           capabilities={}),
+        )
+        dec = parse_decision(
+            act("DISCOVER_QUESTION", target_question="real question"),
+            decision_id="loop_dq1").decision
+        result = rt.execute(dec)
+        assert result.status == "EXECUTED"
+
+        # Read back from DISK (not the in-memory dict) and resolve by id.
+        raw = (ev_dir / "loop_dq1.json").read_text(encoding="utf-8")
+        from research_runtime.evidence_hash import HASH_FIELD
+        assert HASH_FIELD in raw  # the hash must be persisted
+        resolved, issues = resolve_evidence_references(("loop_dq1",),
+                                                       evidence_dir=ev_dir)
+        assert len(resolved) == 1
+        assert issues == []
+
+    def test_tampered_evidence_is_rejected(self, tmp_path):
+        from research_runtime.evidence_hash import seal_with_hash
+        rec = seal_with_hash({"decision_id": "d1", "result": {"x": 1}})
+        rec["result"]["x"] = 999  # tamper after sealing
+        (tmp_path / "ev.json").write_text(json.dumps(rec), encoding="utf-8")
+        resolved, issues = resolve_evidence_references(("ev",), evidence_dir=tmp_path)
+        assert resolved == []
+        assert any("hash mismatch" in i.reason for i in issues)

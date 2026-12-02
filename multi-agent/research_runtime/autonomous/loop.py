@@ -188,15 +188,13 @@ def resolve_evidence_references(
         except (ValueError, OSError) as exc:
             issues.append(EvidenceIssue(ref, f"unparseable: {exc}"))
             continue
-        expected = rec.get("evidence_sha256")
-        if expected:
-            raw = json.dumps(
-                {k: v for k, v in rec.items() if k != "evidence_sha256"},
-                ensure_ascii=False, sort_keys=True, default=str)
-            actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            if actual != expected:
-                issues.append(EvidenceIssue(ref, "hash mismatch / content overwritten"))
-                continue
+        from ..evidence_hash import HASH_FIELD, verify_sealed
+        if HASH_FIELD not in rec:
+            issues.append(EvidenceIssue(ref, "evidence has no integrity hash"))
+            continue
+        if not verify_sealed(rec):
+            issues.append(EvidenceIssue(ref, "hash mismatch / content overwritten"))
+            continue
         if not rec.get("decision_id"):
             issues.append(EvidenceIssue(ref, "no linked decision/experiment"))
             continue
@@ -251,6 +249,10 @@ def run_autonomous_research(
         thresholds=dict(options.get("thresholds", {})),
     )
     contract: EvaluationContract = spec.evaluation_contract
+    # Freeze the baseline SHA at commission creation. Re-verifying against
+    # `contract.sha256` itself is a tautology; this captured value is the
+    # reference the evaluator must match.
+    frozen_contract_sha_at_creation = contract.sha256
 
     if generate is None:
         from ..llm_client import is_configured, make_generate
@@ -293,9 +295,11 @@ def run_autonomous_research(
         capabilities=capabilities, director=director, evidence_dir=evidence_dir,
         remaining_budget=lambda: spec.resource_budget.remaining(),
         frozen_contract_sha=contract.sha256,
-        resolved_evidence_count=lambda: len(
-            [r for r in (evidence_dir / "artifacts").glob("*.jsonl")
-             if r.exists()]) + len(list(evidence_dir.glob("*.json"))),
+        # COUNT VERIFIED EVIDENCE, not files. A tampered/unparseable file
+        # must not satisfy min_evidence for the next action.
+        resolved_evidence_count=lambda: len(resolve_evidence_references(
+            tuple(p.stem for p in evidence_dir.glob("*.json")),
+            evidence_dir=evidence_dir)[0]),
         handler_context=handler_ctx,
     )
 
@@ -348,15 +352,40 @@ def run_autonomous_research(
             knowledge_conflicts=tuple(conflicts[:5]),
             evidence_gaps=evidence_gaps,
         )
+        # Wall-clock MUST include the LLM decision call -- that is the
+        # dominant cost. Starting the timer after decide() left the budget
+        # effectively unenforced.
+        turn_start = time.monotonic()
         outcome = director.decide(ctx, decision_id=f"dec_{turns:04d}")
         decision = outcome.decision
 
-        # Token accounting: the director records call count; estimate tokens
-        # from prompt length when the gateway does not expose usage.
-        turn_start = time.monotonic()
-        spec.resource_budget.used_actions += 1
+        # Pre-execution budget guard: stop BEFORE calling the runtime/engine
+        # if this action would exceed a hard quota. The runtime gate also
+        # checks, but charging happened after execution before this fix.
+        pre_remaining = spec.resource_budget.remaining()
+        would_exceed = False
         if decision.selected_action in (ResearchAction.RUN_EXPERIMENT,
-                                        ResearchAction.VERIFY_FINDING):
+                                        ResearchAction.VERIFY_FINDING) \
+                and (pre_remaining["experiments"] or 0) <= 0:
+            would_exceed = True
+        if (pre_remaining["actions"] or 0) <= 0:
+            would_exceed = True
+        if would_exceed:
+            result = ActionResult(
+                decision_id=decision.decision_id,
+                action=decision.selected_action,
+                status="REJECTED",
+                reason="budget exhausted before execution",
+            )
+        else:
+            result = runtime.execute(decision)
+
+        # Charge ONLY what actually ran: a REJECTED/unavailable experiment
+        # must not consume the experiment quota.
+        charged = result.status in ("EXECUTED", "FAILED")
+        spec.resource_budget.used_actions += 1
+        if charged and decision.selected_action in (
+                ResearchAction.RUN_EXPERIMENT, ResearchAction.VERIFY_FINDING):
             spec.resource_budget.used_experiments += 1
         # Real token count comes from the gateway when provided; otherwise a
         # conservative lower bound from response length is used.
@@ -365,8 +394,6 @@ def run_autonomous_research(
             int(options.get("_last_call_tokens", 0)),
         )
         spec.resource_budget.used_tokens += estimated_tokens
-
-        result = runtime.execute(decision)
         elapsed_minutes = (time.monotonic() - turn_start) / 60.0
         spec.resource_budget.used_wall_clock_minutes += elapsed_minutes
 
@@ -428,7 +455,7 @@ def run_autonomous_research(
     if callable(evaluation):
         # Re-verify the frozen scoreboard at the evaluation entry point.
         from ..evaluation import assert_frozen_contract
-        assert_frozen_contract(contract, contract.sha256)
+        assert_frozen_contract(contract, frozen_contract_sha_at_creation)
         report = evaluation(spec, state, root)
     else:
         report = {

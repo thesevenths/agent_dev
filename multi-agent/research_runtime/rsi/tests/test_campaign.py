@@ -203,3 +203,89 @@ class TestDirectiveFalsePositiveCases:
         assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] in (
             "INCONCLUSIVE", "PASS")
         assert "SCIENTIFIC_FINDING" in r.verdicts
+
+
+class TestPairedSampleIntegrity:
+    def test_single_seed_config_is_rejected(self):
+        with pytest.raises(ValueError, match="min_seeds"):
+            CampaignConfig(generations=3, seeds=(1,), min_seeds=3)
+
+    def test_no_modulo_duplicate_samples(self, tmp_path):
+        r = _run(tmp_path)
+        # 1 promotion task x 3 seeds -> exactly 3 real (task,seed) pairs
+        pr = [x for x in r.paired_results if x["arm"] == "HARNESS_OPTIMIZATION"]
+        assert all(x["n"] == 3 for x in pr)
+        assert all(x["distinct_seeds"] == 3 for x in pr)
+
+
+class TestFalsePositiveChannelsClosed:
+    """Regressions for the two verdict-level false positives found in review."""
+
+    def test_tiny_gain_on_one_seed_cannot_pass_recursive(self, tmp_path):
+        # promotion tasks: +0.3 every seed so harness gate promotes.
+        # evolution tasks: +1e-4 on seed 1 only -- old code passed this.
+        def ev(tasks, harness, seed):
+            base = harness.get("score", 0.5)
+            improved = harness.get("regularisation_step", 0) > 0
+            is_promo = any(t.get("id") == "p1" for t in tasks)
+            if is_promo:
+                return base + (0.3 if improved else 0)
+            # Child strategy changes on evolution tasks: +1e-4 on seed 1 only.
+            bonus = 0.0001 if improved and seed == 1 else 0
+            return base + bonus
+
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path,
+            baseline_harness={"score": 0.5},
+            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            hidden_tasks=[{"id": "h1"}], evaluator=ev,
+            improver_spec=ImproverSpec(rules=("regularisation_tune",)),
+        )
+        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
+        # No child evaluation may be marked passed on a sub-MME delta.
+        for arm_data in r.improver_versions.get("RECURSIVE_RSI", []):
+            for e in arm_data.get("evaluations", []):
+                assert not (e["passed"] and e["mean_delta"] < 0.10)
+            break
+
+    def test_tiny_hidden_delta_cannot_validate_harness(self, tmp_path):
+        def ev(tasks, harness, seed):
+            base = harness.get("score", 0.5)
+            tid = tasks[0].get("id") if tasks else ""
+            if tid == "p1":
+                return base + 0.5  # promotion gate passes
+            if tid == "h1":
+                # 1e-9 on hidden -- old bare > comparison passed this.
+                return base + (1e-9 if harness.get("experience_context_n", 0) else 0)
+            return base
+
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path,
+            baseline_harness={"score": 0.5},
+            evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
+            hidden_tasks=[{"id": "h1"}], evaluator=ev,
+            improver_spec=ImproverSpec(rules=("experience_context",)),
+        )
+        assert r.verdicts.get("HARNESS_OPTIMIZATION_VALIDATED") != "PASS"
+        assert r.verdicts.get("HARNESS_OPTIMIZATION_EXECUTION") != "IMPROVED"
+
+    def test_default_config_evolves_when_gain_exceeds_mme(self, tmp_path):
+        def strong_gain(tasks, harness, seed):
+            base = harness.get("score", 0.5)
+            if harness.get("experience_context_n", 0):
+                base += 0.2
+            if harness.get("failure_focus_n", 0):
+                base += 0.2
+            return base + 0.01 * seed
+
+        r = _run(tmp_path, evaluator=strong_gain)
+        rsi = [p for p in r.strategy_promotions if p["arm"] == "RECURSIVE_RSI"]
+        assert any(p["strategy_diff"] and
+                   p["strategy_diff"]["kind"] == "STRATEGY_CHANGED"
+                   for p in rsi), "default spec has no reachable evolution path"
+
+    def test_sub_mme_gain_correctly_blocks_evolution(self, tmp_path):
+        r = _run(tmp_path)  # default evaluator: ~0.01 gain < MME 0.1
+        rsi = [p for p in r.strategy_promotions if p["arm"] == "RECURSIVE_RSI"]
+        assert all(p["decision"] == "NO_CHANGE" for p in rsi)
+        assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"

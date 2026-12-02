@@ -30,13 +30,12 @@ def _act(action: str, **kw):
 
 class TestAutonomousResearchIntegration:
     def test_full_chain_with_mock_llm(self, tmp_path):
-        import hashlib
+        from research_runtime.evidence_hash import canonical_bytes, seal_with_hash
         ev_dir = tmp_path / "run" / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
-        rec = {"decision_id": "prior", "result": {"claim": "capacity helps"}}
-        rec["evidence_sha256"] = hashlib.sha256(json.dumps(
-            rec, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        (ev_dir / "ev_prior.json").write_text(json.dumps(rec), encoding="utf-8")
+        rec = seal_with_hash(
+            {"decision_id": "prior", "result": {"claim": "capacity helps"}})
+        (ev_dir / "ev_prior.json").write_bytes(canonical_bytes(rec))
 
         gen = MockGenerate([
             _act("DISCOVER_QUESTION", target_question="does structure matter?"),

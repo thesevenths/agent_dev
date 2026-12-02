@@ -157,10 +157,14 @@ class ActionRuntime:
             "result": payload,
             "artifact_ref": artifact_ref,
         }
-        raw = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
+        # Seal BEFORE writing: the hash must be inside the file on disk.
+        # Previously the file was written first and the hash added only to the
+        # in-memory dict, so readers could never verify integrity.
+        from ..evidence_hash import seal_with_hash, canonical_bytes
+        sealed = seal_with_hash(record)
         artifact = self.evidence_dir / f"{decision.decision_id}.json"
-        artifact.write_text(raw, encoding="utf-8")
-        record["evidence_sha256"] = _sha(raw)
+        artifact.write_bytes(canonical_bytes(sealed))
+        record = sealed
         decision.execution_status = "EXECUTED"
         self.director.record_execution(
             decision.decision_id, status="EXECUTED", result_ref=artifact.name)

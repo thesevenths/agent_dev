@@ -93,6 +93,31 @@ independent_evaluator（入口核验 contract SHA）
 
 按任务书 §9.4：未运行的 E2E **不写成通过**。
 
+## 6.1 自查阶段发现的 8 个 bug 及修复（第二轮）
+
+首轮 132 passed 后做了独立批判性审查，发现"测试全绿但逻辑仍错"的 8 处，
+已全部修复并补回归测试（现 140 passed）：
+
+| # | 严重性 | 问题 | 修复 |
+|---|---|---|---|
+| 1 | P0 | `StrategyEvaluation.passed` 用 `n_effective >= seeds//2` 且 MME/CI 硬编码、未参与判断 → 1/3 seed、1e-4 增益可判 PASS | child 评估复用同一 `paired_promotion_gate`（MME/CI/seed 门槛统一） |
+| 2 | P0 | 隐藏集 verdict 用裸 `arm_mean > base_mean`，1e-9 增益即 `HARNESS_OPTIMIZATION_VALIDATED=PASS` | 每 (arm, seed) 独立揭盲 + 对 baseline 同 seed 配对 gate 判定 |
+| 3 | P0 | 默认 `ImproverSpec()` 无规则 → candidate == frozen → 递归默认路径不可达 | 默认给 `experience_context` 规则；补测试验证"够 MME 时可演化、不够时不演化" |
+| 4 | P1 | wall-clock 计时从 decide() 之后开始，LLM 耗时不计入 → 预算实质不设防 | 计时移到 decide() 之前 |
+| 5 | P1 | 被 REJECTED 的实验仍扣 `used_experiments`，挤掉后续合法实验 | 只对 EXECUTED/FAILED 扣配额；execute 前加硬预算预判 |
+| 6 | P1 | `resolved_evidence_count` 用文件数，损坏文件也满足 min_evidence | 改用 `resolve_evidence_references()` 返回的可验证数 |
+| 7 | P1 | `assert_frozen_contract(contract, contract.sha256)` 恒真 | 委托创建时保存基准 SHA，评价时用基准核验 |
+| 8 | P2 | 集成测试夹具 hash 口径与生产不一致（测试通过但证据被判篡改） | 统一用 `evidence_hash.seal_with_hash` + `canonical_bytes` |
+
+另在自查中发现并修复（首轮审查未列）：
+- 证据哈希链断裂：ActionRuntime 先写盘后加 hash → 磁盘文件没有 hash 字段 →
+  reader 静默跳过校验。改为先 seal 再写，并用 `evidence_hash.py` 统一
+  writer/reader 的 `json.dumps` 口径（`separators=(",",":")`）。补
+  "writer→reader 闭环"与"篡改检测"测试。
+- RSI 配对样本伪造：1 task × 3 seeds 时 `zip` 只产生 1 样本，fallback 用
+  `%` 复制成 3 个"独立"样本。改为 (task, seed) 笛卡尔积真配对 +
+  `distinct_seeds >= min_seeds` 硬门槛。
+
 ## 7. 能力判定
 
 | 能力 | 判定 |
