@@ -1,6 +1,8 @@
 """RSI campaign tests including directive §9.3 false-positive regression cases."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from research_runtime.rsi import (
@@ -562,3 +564,22 @@ class TestHiddenMultiTaskRegression:
         assert s2.score_bundle(generation=1, arm="A", seed=1,
                                bundle=full)["score"] == 1.0
         s.cleanup(); s2.cleanup()
+
+
+class TestHiddenDispatchTaskIdentity:
+    def test_framework_assigns_task_id_even_if_runner_omits(self):
+        from research_runtime.rsi.hidden_arr_runner import (
+            HiddenTask, ResearchArtifactBundle, run_hidden_task)
+        h1 = HiddenTask(task_id="h1", question="Q1")
+        h2 = HiddenTask(task_id="h2", question="Q2")
+        # Runner returns a bundle WITHOUT task_id (realistic) but echoes prompt.
+        def runner(prompt, harness, seed):
+            d = json.loads(prompt)
+            return ResearchArtifactBundle(
+                task_id="", question=d["question"],
+                experiments=[{"id": "e"}])
+        b1 = run_hidden_task(runner, h1, {"h": 1}, 1)
+        b2 = run_hidden_task(runner, h2, {"h": 1}, 1)
+        assert b1.task_id == "h1" and b2.task_id == "h2"
+        assert json.loads(h1.prompt())["task_id"] == "h1"
+        assert "answer" not in h1.prompt() and "threshold" not in h1.prompt()

@@ -39,8 +39,14 @@ class HiddenTask:
         )
 
     def prompt(self) -> str:
-        """The ONLY content delivered to the ARR runner."""
-        return json.dumps({"question": self.question, "context": self.context},
+        """The ONLY content delivered to the ARR runner.
+
+        task_id IS included: the runner must echo it in the result bundle so
+        the scorer can distinguish multiple hidden tasks. It carries no answer,
+        rubric, metric or threshold information.
+        """
+        return json.dumps({"task_id": self.task_id, "question": self.question,
+                           "context": self.context},
                           ensure_ascii=False, sort_keys=True)
 
 
@@ -92,4 +98,7 @@ def run_hidden_task(
     # Ensure the runner did not echo the answer/rubric back into the prompt field.
     if task.question not in bundle.question and task.task_id != bundle.task_id:
         raise ValueError("bundle does not correspond to the dispatched task")
+    # The FRAMEWORK owns task identity; a runner cannot lose or forge it.
+    # Without this, every multi-task campaign collided on an empty task_id.
+    object.__setattr__(bundle, "task_id", task.task_id)
     return bundle
