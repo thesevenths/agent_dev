@@ -34,12 +34,18 @@ class TestTaskSplit:
         assert len(all_ids) == len(set(all_ids))
 
 
+def _seed_records(values, *, metric="mse", seeds=(1, 2, 3)):
+    return tuple({"seed": s, "metrics": {metric: float(v)}}
+                 for s, v in zip(seeds, values))
+
+
 class TestTransfer:
     def test_no_baseline_cannot_pass(self):
         r = evaluate_transfer(
             source_domain="physics", source_theory="t", source_evidence=("e1",),
             target_domain="finance", target_baseline=None,
             transferred_method="m", target_metrics={"mse": 0.1},
+            seed_records=_seed_records((0.1, 0.1, 0.1)),
             applicability_match=True, metric_direction="lower", metric_name="mse")
         assert r.verdict == "BLOCKED"
         assert "baseline" in r.failure_reason
@@ -49,6 +55,7 @@ class TestTransfer:
             source_domain="physics", source_theory="t", source_evidence=("e1",),
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.9},
+            seed_records=_seed_records((0.9, 0.9, 0.9)),
             applicability_match=True, metric_direction="lower", metric_name="mse")
         assert r.verdict == "FAIL"
         assert r.transfer_gain < 0
@@ -58,6 +65,7 @@ class TestTransfer:
             source_domain="physics", source_theory="t", source_evidence=("e1",),
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.1},
+            seed_records=_seed_records((0.1, 0.1, 0.1)),
             applicability_match=False)
         assert r.verdict != "PASS"
 
@@ -66,6 +74,56 @@ class TestTransfer:
             source_domain="physics", source_theory="t", source_evidence=("e1",),
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.3},
+            seed_records=_seed_records((0.3, 0.3, 0.3)),
             applicability_match=True, metric_direction="lower", metric_name="mse")
         assert r.verdict == "PASS"
         assert r.transfer_gain == pytest.approx(0.2)
+
+    # ---- P0-H1 reverse tests: fake execution paths must not PASS ----
+    def test_default_seed_array_is_banned(self):
+        with pytest.raises(TypeError, match="unexpected keyword argument 'seeds'"):
+            evaluate_transfer(
+                source_domain="physics", source_theory="t", source_evidence=("e1",),
+                target_domain="finance", target_baseline=0.5,
+                transferred_method="m", target_metrics={"mse": 0.1},
+                applicability_match=True, metric_direction="lower",
+                metric_name="mse", seeds=(1, 2, 3))
+
+    def test_missing_seed_records_blocks(self):
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.1},
+            applicability_match=True, metric_direction="lower", metric_name="mse")
+        assert r.verdict == "BLOCKED"
+        assert "per-seed" in r.failure_reason
+
+    def test_two_seed_records_blocks(self):
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.1},
+            seed_records=_seed_records((0.1, 0.1)),
+            applicability_match=True, metric_direction="lower", metric_name="mse")
+        assert r.verdict == "BLOCKED"
+
+    def test_self_declared_metrics_cannot_fabricate_pass(self):
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.0},
+            seed_records=_seed_records((0.9, 0.9, 0.9)),
+            applicability_match=True, metric_direction="lower", metric_name="mse")
+        assert r.verdict == "FAIL"
+        assert r.target_metrics["mse"] == pytest.approx(0.9)
+
+    def test_duplicate_seed_records_blocked(self):
+        rec = {"seed": 1, "metrics": {"mse": 0.1}}
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.1},
+            seed_records=(rec, dict(rec), dict(rec)),
+            applicability_match=True, metric_direction="lower", metric_name="mse")
+        assert r.verdict == "BLOCKED"
+        assert "duplicate" in r.failure_reason

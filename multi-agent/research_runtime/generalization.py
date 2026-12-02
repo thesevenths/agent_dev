@@ -102,52 +102,91 @@ class TransferResult(BaseModel):
 def evaluate_transfer(
     *, source_domain: str, source_theory: str, source_evidence: tuple[str, ...],
     target_domain: str, target_baseline: float | None,
-    transferred_method: str, target_metrics: dict[str, float],
+    transferred_method: str, target_metrics: dict[str, float] | None = None,
     applicability_match: bool, mme: float = 0.10,
-    seeds: tuple[int, ...] = (1, 2, 3),
-    metric_direction: str = "higher",
-    metric_name: str = "",
+    metric_direction: str = "higher", metric_name: str = "",
+    seed_records: tuple[dict[str, Any], ...] = (),
 ) -> TransferResult:
-    """A transfer only PASSES with a real baseline, matched applicability,
-    identical metric and a gain above MME across >=3 seeds."""
+    """A transfer only PASSES with real per-seed execution records.
+
+    P0-H1: ``seeds=(1, 2, 3)`` was a parameter list that could stand in for
+    real execution and let any caller-declared dict PASS. Callers must now
+    supply >=3 actual per-seed records, each ``{"seed": int, "metrics": {...}}``
+    with distinct seeds and numeric values for the declared metric. The
+    evaluated metric is derived from those records, never from a self-declared
+    ``target_metrics`` dict.
+    """
     result = TransferResult(
         source_domain=source_domain, source_theory=source_theory,
         source_evidence=source_evidence, target_domain=target_domain,
         target_baseline=target_baseline, transferred_method=transferred_method,
-        target_metrics=target_metrics,
+        target_metrics=dict(target_metrics or {}),
         applicability_conditions=(target_domain,),
     )
     if not applicability_match:
         result.failure_reason = "applicability conditions do not match target domain"
         result.verdict = "INCONCLUSIVE"
         return result
-    if not target_metrics:
-        result.failure_reason = "no real target-domain execution metrics"
+    # P0-H1: a default seed list is NOT execution evidence.
+    if not isinstance(seed_records, (tuple, list)) or len(seed_records) < 3:
+        result.failure_reason = (
+            "requires >=3 real per-seed execution records "
+            "(seed_records: tuple of {seed, metrics}); "
+            "a default seed array is not evidence")
+        result.verdict = "BLOCKED"
+        return result
+    metrics_by_seed: list[dict[str, Any]] = []
+    distinct_seeds: set[int] = set()
+    for rec in seed_records:
+        if not isinstance(rec, dict):
+            result.failure_reason = "each seed record must be a dict"
+            result.verdict = "BLOCKED"
+            return result
+        seed = rec.get("seed")
+        metrics = rec.get("metrics")
+        if (not isinstance(seed, int) or isinstance(seed, bool)
+                or not isinstance(metrics, dict)):
+            result.failure_reason = (
+                "each seed record must contain an integer seed and a metrics dict")
+            result.verdict = "BLOCKED"
+            return result
+        if seed in distinct_seeds:
+            result.failure_reason = f"duplicate seed record: {seed}"
+            result.verdict = "BLOCKED"
+            return result
+        distinct_seeds.add(seed)
+        metrics_by_seed.append(metrics)
+    if not metric_name or not all(
+            isinstance(m.get(metric_name), (int, float))
+            and not isinstance(m.get(metric_name), bool)
+            for m in metrics_by_seed):
+        result.failure_reason = (
+            f"metric {metric_name!r} must be numeric in every seed record")
+        result.verdict = "INCONCLUSIVE"
+        return result
+    # Derive the evaluated metric from real per-seed measurements only.
+    derived: dict[str, float] = {}
+    for key in set().union(*(set(m) for m in metrics_by_seed)):
+        values = [float(m[key]) for m in metrics_by_seed
+                  if isinstance(m.get(key), (int, float))
+                  and not isinstance(m.get(key), bool)]
+        if values:
+            derived[key] = sum(values) / len(values)
+    result.target_metrics = derived
+    if not derived:
+        result.failure_reason = "no real target-domain execution metrics in seed records"
         result.verdict = "BLOCKED"
         return result
     if target_baseline is None:
         result.failure_reason = "no target-domain baseline; cannot claim transfer gain"
         result.verdict = "BLOCKED"
         return result
-    if len(seeds) < 3:
-        result.failure_reason = "insufficient seeds"
-        result.verdict = "INCONCLUSIVE"
-        return result
-    # The evaluated metric MUST be explicitly declared by the caller and
-    # present in the real target metrics. Silently taking the first dict key
-    # let unrelated metrics produce a PASS.
-    if not metric_name or metric_name not in target_metrics:
-        result.failure_reason = (
-            f"metric {metric_name!r} not explicitly declared in target metrics")
-        result.verdict = "INCONCLUSIVE"
-        return result
-    primary = float(target_metrics[metric_name])
     direction = metric_direction.lower()
     if direction not in ("higher", "lower"):
         result.failure_reason = f"unknown metric_direction {metric_direction!r}"
         result.verdict = "INCONCLUSIVE"
         return result
-    # Direction-aware gain: for MSE/error metrics LOWER is better.
+    primary = derived[metric_name]
     gain = ((target_baseline - primary) if direction == "lower"
             else (primary - target_baseline))
     result.transfer_gain = gain
