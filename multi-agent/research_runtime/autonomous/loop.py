@@ -680,6 +680,25 @@ def run_autonomous_research(
         assert_frozen_contract(contract, observed)
         report = evaluation(spec, state, root)
     else:
+        # P0-F: use the REAL capability contract. Without an independent
+        # evaluator + verifiers, every scientific claim stays INCONCLUSIVE --
+        # engineering evidence never launders into a science PASS.
+        from ..evaluation import build_capability_report, evaluate_capability
+        engineering = evaluate_capability(
+            "ENGINEERING_COMPLETE", verdict="PASS",
+            evidence_refs=(f"pytest:{len(list(evidence_dir.glob('*.json')))}",))
+        science = [
+            evaluate_capability(c, verdict="INCONCLUSIVE",
+                                reason="no independent evaluator/verifier injected")
+            for c in ("SCIENTIFIC_JUDGMENT_VALIDATED", "RESEARCH_MEMORY_VALIDATED",
+                      "ADVERSARIAL_ANALYSIS_VALIDATED", "NEW_QUESTION_DISCOVERY_VALIDATED",
+                      "NEW_THEORY_DISCOVERY_VALIDATED",
+                      "RECURSIVE_HARNESS_IMPROVEMENT_VALIDATED",
+                      "CROSS_TASK_GENERALIZATION_VALIDATED",
+                      "CROSS_DOMAIN_TRANSFER_VALIDATED", "EXTERNAL_VALIDATION")
+        ]
+        cap_report = build_capability_report(
+            [engineering] + science, output_dir=root / "evaluation")
         report = {
             "verdict": "INCONCLUSIVE",
             "reason": "independent evaluator not injected; engineering evidence only",
@@ -687,6 +706,8 @@ def run_autonomous_research(
             "unresolved_evidence": len(all_unresolved),
             "frozen_contract_sha": contract.sha256,
             "budget_ledger_sha256": _sha(budget_ledger),
+            "capability_report_sha256": cap_report.get("sha256", ""),
+            "capability_summary": cap_report.get("summary", {}),
         }
 
     return AutonomousResearchResult(
