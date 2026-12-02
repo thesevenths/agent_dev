@@ -142,26 +142,78 @@ class HiddenScorer:
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
         # Deterministic rubric: each case checks a frozen structural/scientific
         # property of the REAL research bundle. No LLM self-score is consulted.
-        scores = []
+        scores: list[float] = []
+        judgments: list[dict[str, Any]] = []
         for c in cases:
             # BUGFIX: configs freeze `metric`; legacy configs used `check`.
-            # Accept both, else a real production campaign scores 0 for every
-            # case purely because of a field-name mismatch.
             key = str(c.get("check") or c.get("metric") or "")
             threshold = c.get("threshold")
-            value = self._rubric_value(key, data)
+            judgment = self._quality_judgment(key, data)
+            value = judgment.get("score")
             if value is None or threshold is None:
+                # INCONCLUSIVE: no objective auto-score. Never a fabricated PASS.
                 scores.append(0.0)
             else:
                 scores.append(1.0 if float(value) >= float(threshold) else 0.0)
+            judgments.append({"metric": key, **judgment})
         mean = sum(scores) / len(scores) if scores else 0.0
+        # P0-2: structural completeness is reported SEPARATELY and NEVER maps
+        # to scientific quality. A hundred empty questions cannot raise score.
+        structural = self._structural_integrity(data)
+        all_inconclusive = all(j.get("status") == "INCONCLUSIVE" for j in judgments)
         return {
             "score": mean, "n": len(scores), "arm": arm, "seed": seed,
             "generation": generation,
+            "scientific_quality": judgments,
+            "structural_integrity": structural,
+            "verdict": "INCONCLUSIVE" if all_inconclusive else "ASSESSED",
             "bundle_sha256": getattr(bundle, "sha256", ""),
             "signature": hashlib.sha256(json.dumps(
                 {"score": mean, "n": len(scores)}, sort_keys=True).encode()).hexdigest(),
         }
+
+    @staticmethod
+    def _structural_integrity(data: dict[str, Any]) -> dict[str, Any]:
+        stages = ("questions_found", "hypotheses", "theories",
+                  "experiments", "analysis")
+        present = {s: bool(data.get(s)) for s in stages}
+        return {"stages_present": present,
+                "fraction": sum(present.values()) / len(stages),
+                "note": "structural completeness only; NOT scientific quality"}
+
+    @staticmethod
+    def _quality_judgment(metric: str, data: dict[str, Any]) -> dict[str, Any]:
+        """P0-2: real content criteria, not counts."""
+        from .scientific_quality import (
+            question_quality, hypothesis_quality, theory_discrimination,
+            experiment_design_quality, evidence_judgment, blind_review_metric,
+            BLIND_REVIEW_METRICS)
+        if metric in BLIND_REVIEW_METRICS:
+            return blind_review_metric(metric)
+        mapping = {
+            "question_discovery_quality": lambda: question_quality(
+                data.get("questions_found", [])),
+            "hypothesis_falsifiability": lambda: hypothesis_quality(
+                data.get("hypotheses", [])),
+            "competing_theory_discrimination": lambda: theory_discrimination(
+                data.get("theories", []),
+                (data.get("experiments") or [None])[0]),
+            "experiment_design_quality": lambda: experiment_design_quality(
+                data.get("experiments", [])),
+            "experiment_execution_validity": lambda: experiment_design_quality(
+                data.get("experiments", [])),
+            "evidence_judgment_accuracy": lambda: evidence_judgment(
+                data.get("evidence_refs", [])),
+        }
+        fn = mapping.get(metric)
+        if fn:
+            return fn()
+        # Legacy structural metric names: NOT scientific quality. Return
+        # INCONCLUSIVE rather than laundering a count into a quality score.
+        if metric in ("questions_found", "hypotheses", "theories",
+                      "experiments", "evidence_refs", "analysis", "overall"):
+            return blind_review_metric(metric)
+        return blind_review_metric(metric)
 
     @staticmethod
     def _rubric_value(check: str, data: dict[str, Any]) -> float | None:

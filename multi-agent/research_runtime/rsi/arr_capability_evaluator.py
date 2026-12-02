@@ -68,11 +68,13 @@ def evaluate_arr_run(
     # 1. Question discovery: a ranked multi-candidate report with context.
     discoveries = [a for a in analysis if a.get("kind") == "question_discovery"]
     if discoveries:
+        from .scientific_quality import question_quality
         report = (discoveries[-1].get("content") or {}).get("candidates", [])
         selected = (discoveries[-1].get("content") or {}).get("selected_question_ids", [])
-        scores["question_discovery_quality"] = min(
-            1.0, (len(selected) + len(report)) / 6.0) if selected else 0.0
+        q = question_quality([c for c in report if isinstance(c, dict)])
+        scores["question_discovery_quality"] = q["score"] if selected else 0.0
         details["question_ids"] = list(selected)
+        details["question_quality"] = q
     else:
         scores["question_discovery_quality"] = 0.0
 
@@ -101,15 +103,25 @@ def evaluate_arr_run(
     valid_exps = [e for e in experiments
                   if isinstance(e, dict) and e.get("metrics")
                   and e.get("raw_data_hash") and e.get("dataset_version")]
-    scores["experiment_design_quality"] = min(1.0, len(experiments) / 3.0)
+    # P0-2: design quality is judged by CONTENT criteria, never by count.
+    from .scientific_quality import experiment_design_quality
+    scores["experiment_design_quality"] = experiment_design_quality(
+        [e for e in experiments if isinstance(e, dict)])["score"]
     scores["experiment_execution_validity"] = (
         len(valid_exps) / len(experiments) if experiments else 0.0)
 
-    # 6. Evidence judgment: artifacts bound to resolved evidence ids.
+    # P0-2: evidence judgment is CONSISTENCY between evidence and conclusion,
+    # not a count of resolved ids. Explicit contradiction lowers the score.
+    from .scientific_quality import evidence_judgment
+    evidence_rows = []
+    for e in experiments:
+        if isinstance(e, dict):
+            evidence_rows.append({"supports_conclusion":
+                                  bool(e.get("supports_conclusion"))})
     unresolved = list(getattr(result, "unresolved_evidence", ()) or ())
-    total_refs = len(unresolved) + len(experiments)
-    scores["evidence_judgment_accuracy"] = (
-        len(experiments) / total_refs if total_refs else 0.0)
+    evidence_rows.extend({"supports_conclusion": False} for _ in unresolved)
+    scores["evidence_judgment_accuracy"] = evidence_judgment(
+        evidence_rows)["score"]
 
     # 7/8. Counterexample & confounder handling: ONLY count results that
     # reached a verified verdict via a REAL experiment, never bare LLM text.

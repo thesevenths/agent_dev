@@ -519,9 +519,10 @@ class TestHiddenTaskRealExecution:
             experiments=[{"id": "e1"}, {"id": "e2"}],
             agent_self_score=1.0)  # self-score ignored
         out = s.score_bundle(generation=1, arm="A", seed=1, bundle=bundle)
-        assert out["score"] == 1.0
+        # Structural metric names are NOT scientific quality -> INCONCLUSIVE.
+        assert out["verdict"] == "INCONCLUSIVE"
         assert out["bundle_sha256"] == bundle.sha256
-        # Empty bundle with self-score 1.0 must score 0
+        # Empty bundle with self-score 1.0 must not be a PASS
         s2 = HiddenScorer([{"id": "h1", "check": "experiments", "threshold": 2}], 1)
         empty = ResearchArtifactBundle(task_id="h1", question="q", agent_self_score=1.0)
         assert s2.score_bundle(generation=1, arm="A", seed=1,
@@ -535,13 +536,13 @@ class TestHiddenMultiTaskRegression:
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
         # Frozen configs use `metric`, as campaign.py validates/requires.
         s = HiddenScorer([
-            {"id": "h1", "metric": "experiments", "threshold": 1},
-            {"id": "h2", "metric": "experiments", "threshold": 1},
+            {"id": "h1", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
+            {"id": "h2", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
         ], 1)
         b1 = ResearchArtifactBundle(task_id="h1", question="q1",
-                                    experiments=[{"id": "e1"}])
+            evidence_refs=[{"supports_conclusion": True}])
         b2 = ResearchArtifactBundle(task_id="h2", question="q2",
-                                    experiments=[{"id": "e2"}])
+            evidence_refs=[{"supports_conclusion": True}])
         o1 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b1)
         o2 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b2)
         assert o1["score"] == 1.0 and o2["score"] == 1.0
@@ -551,16 +552,17 @@ class TestHiddenMultiTaskRegression:
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
         s = HiddenScorer([{"id": "h1", "metric": "question_discovery_quality",
-                           "threshold": 2}], 1)
+                           "threshold": 1}], 1)
         empty = ResearchArtifactBundle(task_id="h1", question="q",
                                        agent_self_score=1.0)
         assert s.score_bundle(generation=1, arm="A", seed=1,
                               bundle=empty)["score"] == 0.0
         s2 = HiddenScorer([{"id": "h1", "metric": "question_discovery_quality",
-                            "threshold": 2}], 1)
+                            "threshold": 1}], 1)
         full = ResearchArtifactBundle(task_id="h1", question="q",
-                                      questions_found=["a", "b"],
-                                      agent_self_score=0.0)
+            questions_found=[{"question": "Does X cause Y under condition Z?",
+                              "research_gap": "untested interaction in prior work"}],
+            agent_self_score=0.0)
         assert s2.score_bundle(generation=1, arm="A", seed=1,
                                bundle=full)["score"] == 1.0
         s.cleanup(); s2.cleanup()
@@ -583,3 +585,54 @@ class TestHiddenDispatchTaskIdentity:
         assert b1.task_id == "h1" and b2.task_id == "h2"
         assert json.loads(h1.prompt())["task_id"] == "h1"
         assert "answer" not in h1.prompt() and "threshold" not in h1.prompt()
+
+
+class TestP0ScientificQualityAntiGaming:
+    """Directive §2 acceptance criteria."""
+    def test_100_empty_questions_do_not_beat_few_quality(self):
+        from research_runtime.rsi.scientific_quality import question_quality
+        empty = [{"question": "", "research_gap": ""} for _ in range(100)]
+        quality = [{"question": "Does X cause Y under condition Z?",
+                    "research_gap": "Prior work never tested this interaction"}]
+        assert question_quality(empty)["score"] == 0.0
+        assert question_quality(quality)["score"] == 1.0
+
+    def test_unfalsifiable_hypothesis_scores_zero(self):
+        from research_runtime.rsi.scientific_quality import hypothesis_quality
+        good = [{"variable": "learning rate",
+                 "prediction": "increasing learning rate decreases loss",
+                 "applicability": "small datasets only",
+                 "falsification_condition": "loss >= 0.5 after 3 seeds"}]
+        bad = [{"variable": "everything", "prediction": "it affects things",
+                "applicability": "", "falsification_condition": "nothing happens"}]
+        assert hypothesis_quality(good)["score"] == 1.0
+        assert hypothesis_quality(bad)["score"] == 0.0
+
+    def test_undiscriminating_experiment_scores_zero(self):
+        from research_runtime.rsi.scientific_quality import theory_discrimination
+        theories = [
+            {"predicted_observation": "loss decreases with more data"},
+            {"predicted_observation": "loss increases with more data"},
+        ]
+        good = {"distinguishes_theories": True,
+                "design": "compare loss curves across matched data budgets"}
+        bad = {"distinguishes_theories": False, "design": "measure something"}
+        assert theory_discrimination(theories, good)["score"] == 1.0
+        assert theory_discrimination(theories, bad)["score"] == 0.0
+        same = [{"predicted_observation": "loss decreases"},
+                {"predicted_observation": "loss decreases"}]
+        assert theory_discrimination(same, good)["score"] == 0.0
+
+    def test_contradictory_evidence_lower_score(self):
+        from research_runtime.rsi.scientific_quality import evidence_judgment
+        consistent = [{"supports_conclusion": True} for _ in range(3)]
+        mixed = [{"supports_conclusion": True},
+                 {"supports_conclusion": False},
+                 {"supports_conclusion": False}]
+        assert evidence_judgment(consistent)["score"] == 1.0
+        assert evidence_judgment(mixed)["score"] == 0.0
+
+    def test_blind_review_metric_is_inconclusive(self):
+        from research_runtime.rsi.scientific_quality import blind_review_metric
+        r = blind_review_metric("novelty")
+        assert r["score"] is None and r["status"] == "INCONCLUSIVE"
