@@ -85,6 +85,9 @@ class KnowledgeItem(BaseModel):
     origin: str = "LLM"  # LLM | EXPERIMENT | HUMAN | EVALUATOR
     created_at: str = Field(default_factory=_now)
     note: str = ""
+    # Structured claim for conflict detection (not free-text negation).
+    claim_structure: dict[str, Any] = Field(default_factory=dict)
+    # e.g. {"variable": "mse", "direction": "decrease", "population": "pendulum"}
 
     @field_validator("entity_kind")
     @classmethod
@@ -156,28 +159,40 @@ class ResearchMemoryStore:
         return out
 
     def detect_conflicts(self) -> list[dict[str, Any]]:
-        """Two SUPPORTED items with opposing claims in one domain = conflict."""
-        conflicts = []
+        """Structured conflict detection (§6.4).
+
+        Two supported claims conflict when they share variable + population
+        + applicability but predict OPPOSITE directions. Free-text "not"
+        prefixes are NOT used -- they produce false positives/negatives.
+        Items lacking structure fall back to exact claim equality only (they
+        cannot be judged semantically and are reported as unresolved).
+        """
+        conflicts: list[dict[str, Any]] = []
         supported = [x for x in self._items if x.state in ("SUPPORTED", "REPLICATED")]
+        opposite = {"increase": "decrease", "decrease": "increase",
+                    "positive": "negative", "negative": "positive"}
         for i, a in enumerate(supported):
             for b in supported[i + 1:]:
                 if a.domain != b.domain or a.item_id == b.item_id:
                     continue
-                ta, tb = a.claim.lower(), b.claim.lower()
-                def _strip_article(s: str) -> str:
-                    for article in ("the ", "a ", "an "):
-                        if s.startswith(article):
-                            return s[len(article):]
-                    return s
-                na, nb = _strip_article(ta), _strip_article(tb)
-                # Normalize the negation target too: "not the method" -> "not method"
-                normalized_b = _strip_article(nb[4:]) if nb.startswith("not ") else nb
-                normalized_a = _strip_article(na[4:]) if na.startswith("not ") else na
-                if normalized_b == na or normalized_a == nb:
+                sa, sb = a.claim_structure, b.claim_structure
+                if sa and sb:
+                    va, vb = sa.get("variable"), sb.get("variable")
+                    pa, pb = sa.get("population"), sb.get("population")
+                    da, db = str(sa.get("direction", "")).lower(), str(sb.get("direction", "")).lower()
+                    if va and va == vb and pa == pb and db == opposite.get(da):
+                        conflicts.append({
+                            "a": a.item_id, "b": b.item_id,
+                            "domain": a.domain, "variable": va,
+                            "direction_a": da, "direction_b": db,
+                            "basis": "structured",
+                            "resolution": "WEAKENED_BOTH",
+                        })
+                elif a.claim.strip().lower() == b.claim.strip().lower():
                     conflicts.append({
-                        "a": a.item_id, "b": b.item_id,
-                        "domain": a.domain,
-                        "resolution": "WEAKENED_BOTH",
+                        "a": a.item_id, "b": b.item_id, "domain": a.domain,
+                        "basis": "exact_claim_equality_unresolved",
+                        "resolution": "INCONCLUSIVE",
                     })
         return conflicts
 

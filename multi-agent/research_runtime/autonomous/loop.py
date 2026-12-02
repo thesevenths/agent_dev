@@ -281,12 +281,29 @@ def run_autonomous_research(
     state = ResearchState(objective_id=spec.objective_id)
 
     from ..director.action_handlers import HandlerContext
+    from ..discovery_engine import DISCOVERY_HANDLERS, DiscoveryContext
     capabilities: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = dict(
         options.get("capabilities", {}))
+    # Real discovery context from injected literature/memory providers.
+    # Without either, discovery handlers return ACTION_UNAVAILABLE.
+    discovery_ctx = options.get("discovery_context") or DiscoveryContext(
+        literature=capabilities.get("literature"),
+        memory=lambda: [x.model_dump(mode="json") for x in memory.retrieve(
+            domain=spec.research_domain or None,
+            question=state.current_question,
+            theory=" ".join(state.theories),
+        )],
+        results=lambda: state.completed_experiments,
+        theories=lambda: state.theories,
+        questions=lambda: [state.current_question] if state.current_question else [],
+    )
     handler_ctx = HandlerContext(
         artifacts_dir=root / "evidence" / "artifacts",
         capabilities=capabilities, generate=generate,
+        discovery_context=discovery_ctx,
     )
+    # Default to REAL discovery handlers; explicit override can disable.
+    handler_overrides = options.get("handler_overrides", DISCOVERY_HANDLERS)
     evidence_dir = root / "evidence"
     budget_ledger_path = root / "budget_ledger.jsonl"
     restored_turns = 0
@@ -318,6 +335,7 @@ def run_autonomous_research(
             tuple(p.stem for p in evidence_dir.glob("*.json")),
             evidence_dir=evidence_dir)[0]),
         handler_context=handler_ctx,
+        overrides=handler_overrides,  # REAL discovery handlers by default
     )
 
     stopped_by_llm = False
@@ -427,28 +445,69 @@ def run_autonomous_research(
 
         if result.status == "EXECUTED":
             writes = result.payload.get("writes", "")
-            kind_map = {
-                "research_question": "ResearchQuestion",
-                "hypothesis": "Hypothesis", "theory": "Theory",
-                "experiment_result": "ExperimentResult",
-                "counterexample": "Evidence", "confounder_analysis": "Evidence",
-                "analysis": "ScientificFinding", "theory_revision": "MemoryRevision",
-                "verification": "Evidence", "citation": "Citation",
-            }
-            entity_kind = kind_map.get(writes, "ResearchMethod")
-            try:
-                memory.add(KnowledgeItem(
-                    item_id=f"{decision.decision_id}_{writes}",
-                    entity_kind=entity_kind,
-                    claim=str(result.payload.get("result", {}).get(
-                        "question") or decision.target_question or writes)[:500],
-                    origin="EXPERIMENT" if result.payload.get("result") else "LLM",
-                    state="PROPOSED",
-                    note=f"action={decision.selected_action.value} "
-                         f"artifact={result.artifact_ref}",
-                ))
-            except ValueError:
-                pass  # invalid provenance for promotion is not silently kept
+            p = result.payload.get("result", {})
+            if writes in ("experiment_result", "verification") and isinstance(p, dict):
+                # §6.2: real experiment facts first, with full provenance.
+                from ..memory import ExperimentFact, EvidenceMemory
+                fact = ExperimentFact(
+                    experiment_id=str(p.get("run_id") or decision.decision_id),
+                    hypothesis_id=str(p.get("hypothesis_id", "")),
+                    theory_id=str(p.get("theory_id", "")),
+                    question_id=str(p.get("question_id", "")),
+                    failures=tuple(p.get("failures", ()) or ()),
+                    counterexamples=tuple(p.get("counterexamples", ()) or ()),
+                    applicability_conditions=tuple(
+                        p.get("applicability_conditions", ()) or ()),
+                    # NEVER substitute the decision-record hash for raw_data_hash:
+                    # that fabricated provenance made failed runs look complete.
+                    raw_data_hash=str(p.get("raw_data_hash", "")),
+                    code_commit=str(p.get("code_commit", "")),
+                    dataset_version=str(p.get("dataset_version", "")),
+                    configuration_hash=str(p.get("configuration_hash", "")),
+                    engine_version=str(p.get("engine_version", "")),
+                    evaluation_version=str(p.get("evaluation_version", "")),
+                    random_seeds=tuple(p.get("random_seeds", ()) or ()),
+                    metrics={k: float(v) for k, v in (p.get("metrics", {}) or {}).items()
+                             if isinstance(v, (int, float))},
+                    uncertainty={k: float(v) for k, v in (p.get("uncertainty", {}) or {}).items()
+                                 if isinstance(v, (int, float))},
+                    verification_record=p.get("verification_record", {}) or {},
+                    evidence_sha256=str(result.payload.get("evidence_sha256", "")),
+                )
+                if fact.is_complete():
+                    try:
+                        EvidenceMemory(memory).record_experiment(fact)
+                    except ValueError:
+                        pass  # incomplete facts are not silently promoted
+                else:
+                    # Incomplete provenance is recorded as a FailureExperience
+                    # rather than pretending to be an experiment fact.
+                    memory.add(KnowledgeItem(
+                        item_id=f"{decision.decision_id}_failure",
+                        entity_kind="FailureExperience",
+                        claim=f"experiment {writes} lacked complete provenance",
+                        origin="EXPERIMENT", state="INCONCLUSIVE",
+                        note=str(p)[:500]))
+            else:
+                kind_map = {
+                    "research_question": "ResearchQuestion",
+                    "hypothesis": "Hypothesis", "theory": "Theory",
+                    "counterexample": "Evidence", "confounder_analysis": "Evidence",
+                    "analysis": "ScientificFinding", "theory_revision": "MemoryRevision",
+                    "citation": "Citation",
+                }
+                entity_kind = kind_map.get(writes, "ResearchMethod")
+                try:
+                    memory.add(KnowledgeItem(
+                        item_id=f"{decision.decision_id}_{writes}",
+                        entity_kind=entity_kind,
+                        claim=str(p.get("question") or decision.target_question or writes)[:500],
+                        origin="LLM", state="PROPOSED",
+                        note=f"action={decision.selected_action.value} "
+                             f"artifact={result.artifact_ref}",
+                    ))
+                except ValueError:
+                    pass
 
         state.apply(result, decision)
         turns += 1

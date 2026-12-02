@@ -54,12 +54,21 @@ class HandlerContext:
         capabilities: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
         generate: Callable[[str], str] | None = None,
         theory_registry_path: str | Path | None = None,
+        discovery_context: Any | None = None,
     ):
         self.root = Path(artifacts_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         self.capabilities = dict(capabilities)
         self.generate = generate
         self.theory_registry_path = theory_registry_path or self.root / "theory_versions.jsonl"
+        # Optional provider for real discovery context (literature/memory/
+        # theories/results). Without it, DISCOVER_QUESTION is unavailable.
+        self.discovery_context = discovery_context
+
+    def has_discovery_context(self) -> bool:
+        return self.discovery_context is not None and any(
+            hasattr(self.discovery_context, m)
+            for m in ("literature", "memory", "theories", "results"))
 
     def store(self, kind: str) -> ArtifactStore:
         return ArtifactStore(self.root, kind)
@@ -165,12 +174,30 @@ def handler_design_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[st
 def handler_run_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, Any]:
     fn = ctx.require("engine")
     out = fn(d)
-    if not isinstance(out, dict) or "metrics" not in out:
+    if not isinstance(out, dict):
+        raise ActionUnavailableError("engine returned no structured result")
+    # A failed engine run must never be recorded as an executed experiment.
+    status = str(out.get("status", "")).upper()
+    if status in ("FAILED", "ERROR", "CRASH") or out.get("failures"):
+        raise ActionUnavailableError(
+            f"engine reported failure ({status or out.get('failures')}); "
+            "not recording experiment success")
+    if "metrics" not in out:
         raise ActionUnavailableError(
             "engine handler returned no metrics; not recording experiment success")
+    # Preserve ALL provenance the engine reported -- the memory layer needs
+    # it to build a complete ExperimentFact. Dropping these fields silently
+    # degraded every experiment into FailureExperience.
+    provenance_keys = (
+        "raw_data_hash", "code_commit", "dataset_version", "configuration_hash",
+        "engine_version", "evaluation_version", "random_seeds", "uncertainty",
+        "hypothesis_id", "question_id", "theory_id", "failures", "counterexamples",
+        "applicability_conditions", "verification_record", "experiment_spec",
+    )
+    provenance = {k: out[k] for k in provenance_keys if k in out}
     return ctx.store("ExperimentResult").append({
         **_base(d), "metrics": out["metrics"], "run_id": out.get("run_id", ""),
-        "entity_kind": "ExperimentResult",
+        **provenance, "entity_kind": "ExperimentResult",
     })
 
 

@@ -95,15 +95,20 @@ class TestMemoryBehavior:
         prov = _prov()
         store.add(KnowledgeItem(
             item_id="k5", entity_kind="ScientificFinding",
-            claim="the method improves accuracy", domain="world_models",
-            origin="EXPERIMENT", state="SUPPORTED", provenance=prov))
+            claim="method improves accuracy", domain="world_models",
+            origin="EXPERIMENT", state="SUPPORTED", provenance=prov,
+            claim_structure={"variable": "accuracy", "direction": "increase",
+                             "population": "world_models"}))
         store.add(KnowledgeItem(
             item_id="k6", entity_kind="ScientificFinding",
-            claim="not the method improves accuracy", domain="world_models",
-            origin="EXPERIMENT", state="SUPPORTED", provenance=prov))
+            claim="method decreases accuracy", domain="world_models",
+            origin="EXPERIMENT", state="SUPPORTED", provenance=prov,
+            claim_structure={"variable": "accuracy", "direction": "decrease",
+                             "population": "world_models"}))
         conflicts = store.detect_conflicts()
         assert len(conflicts) == 1
         assert conflicts[0]["resolution"] == "WEAKENED_BOTH"
+        assert conflicts[0]["basis"] == "structured"
 
     def test_cross_domain_transfer_requires_replication(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")

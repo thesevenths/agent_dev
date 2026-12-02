@@ -28,6 +28,7 @@ class TestActionChoice:
         r = run_autonomous_research(
             "Explore JEPA world models", generate=gen, workdir=tmp_path,
             budget=ResourceBudget(max_actions=10, max_experiments=0),
+            options={"handler_overrides": {}},  # loop-semantics test, not discovery
         )
         assert r.stopped_by_llm
         assert r.state.hypotheses == ["h1", "h2"]
@@ -227,7 +228,8 @@ class TestThirdRoundBugRegressions:
         from research_runtime.evidence_hash import HASH_FIELD
         r1 = run_autonomous_research(
             "first", generate=gen_factory("FIRST_RUN"),
-            workdir=tmp_path, budget=ResourceBudget(max_actions=5))
+            workdir=tmp_path, budget=ResourceBudget(max_actions=5),
+            options={"handler_overrides": {}})
         assert r1.stopped_by_llm
         first = (tmp_path / "evidence" / "dec_0000.json").read_text(
             encoding="utf-8")
@@ -239,9 +241,122 @@ class TestThirdRoundBugRegressions:
                                   "used_experiments": 0}) + "\n")
         r2 = run_autonomous_research(
             "first", generate=gen_factory("SECOND_RUN_OVERWRITE"),
-            workdir=tmp_path, budget=ResourceBudget(max_actions=5))
+            workdir=tmp_path, budget=ResourceBudget(max_actions=5),
+            options={"handler_overrides": {}})
         # Global decision ids continue (dec_0002+), so dec_0000 is untouched.
         assert (tmp_path / "evidence" / "dec_0002.json").exists()
         after = (tmp_path / "evidence" / "dec_0000.json").read_text(
             encoding="utf-8")
         assert first == after  # original sealed evidence untouched
+
+
+class TestDiscoveryWiredIntoLoop:
+    def test_discover_question_uses_real_flow_in_production(self, tmp_path):
+        """DISCOVER_QUESTION must produce a full report, not save LLM text."""
+        questions_payload = json.dumps({"questions": [
+            {"question": "Does latent prediction improve long horizon control?",
+             "research_gap": "untested long horizon",
+             "scientific_value": 0.8, "falsifiability": 0.8,
+             "feasibility": 0.8, "expected_information_gain": 0.8},
+            {"question": "Can seed variance explain JEPA gains?",
+             "research_gap": "confounder", "scientific_value": 0.7,
+             "falsifiability": 0.7, "feasibility": 0.7,
+             "expected_information_gain": 0.7},
+        ]})
+        gen = MockGenerate([
+            act("DISCOVER_QUESTION", target_question="find gaps"),
+            questions_payload,
+            act("STOP_RESEARCH"),
+        ])
+        lit = {"literature": lambda d: {"citations": [
+            {"id": "ref1", "claim": "JEPA helps short horizon"}]}}
+        r = run_autonomous_research(
+            "find gaps", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"capabilities": lit, "objective_id": "disc_obj"},
+        )
+        assert r.stopped_by_llm
+        artifacts = list((tmp_path / "evidence" / "artifacts").glob(
+            "questiondiscoveryreport.jsonl"))
+        assert artifacts, "no QuestionDiscoveryReport produced"
+        line = json.loads(artifacts[0].read_text(encoding="utf-8").strip())
+        assert len(line["report"]["candidates"]) == 2
+        assert line["report"]["context_sources"] == ["literature"]
+
+    def test_no_context_discover_is_unavailable(self, tmp_path):
+        gen = MockGenerate([act("DISCOVER_QUESTION", target_question="x"),
+                            act("STOP_RESEARCH")])
+        r = run_autonomous_research(
+            "x", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"objective_id": "noctx"},
+        )
+        assert r.stopped_by_llm
+        assert any("ACTION_UNAVAILABLE" in f for f in r.state.failures)
+        assert not list((tmp_path / "evidence" / "artifacts").glob(
+            "questiondiscoveryreport.jsonl"))
+
+
+class TestEvidenceMemoryWiredIntoLoop:
+    def test_experiment_fact_enters_memory(self, tmp_path):
+        """RUN_EXPERIMENT with complete provenance must store ExperimentFact."""
+        import hashlib as _h
+        engine_payload = {
+            "run_id": "real_run_1", "metrics": {"mse": 0.1},
+            "raw_data_hash": "h1", "code_commit": "c1", "dataset_version": "ds1",
+            "configuration_hash": "cfg1", "engine_version": "e1",
+            "evaluation_version": "ev1", "random_seeds": [1, 2],
+            "uncertainty": {"mse": 0.01},
+        }
+        def engine(d):
+            return engine_payload
+        from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
+        ev_dir = tmp_path / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        rec = seal_with_hash({"decision_id": "prior", "writes": "experiment_result",
+                              "result": {"metrics": {"mse": 0.2}}})
+        (ev_dir / "prior.json").write_bytes(canonical_bytes(rec))
+        gen = MockGenerate([
+            act("RUN_EXPERIMENT", target_question="run it",
+                evidence_references=["prior"]),
+            act("STOP_RESEARCH"),
+        ])
+        r = run_autonomous_research(
+            "exp", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"capabilities": {"engine": engine},
+                     "objective_id": "em_obj", "handler_overrides": {}},
+        )
+        assert r.stopped_by_llm
+        from research_runtime.memory import ResearchMemoryStore
+        store = ResearchMemoryStore(tmp_path / "research_memory.jsonl")
+        facts = [x for x in store.all() if x.entity_kind == "ExperimentResult"]
+        assert facts, "no experiment fact written to memory"
+        assert facts[0].state == "UNDER_TEST"  # not auto-PROPOSED/VERIFIED
+        assert facts[0].provenance.metrics["mse"] == 0.1
+
+    def test_incomplete_experiment_is_failure_experience(self, tmp_path):
+        def engine(d):
+            return {"run_id": "r1", "metrics": {"mse": 0.1}}  # no provenance
+        from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
+        ev_dir = tmp_path / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        rec = seal_with_hash({"decision_id": "prior", "writes": "experiment_result",
+                              "result": {"metrics": {"mse": 0.2}}})
+        (ev_dir / "prior.json").write_bytes(canonical_bytes(rec))
+        gen = MockGenerate([
+            act("RUN_EXPERIMENT", target_question="run it",
+                evidence_references=["prior"]),
+            act("STOP_RESEARCH"),
+        ])
+        r = run_autonomous_research(
+            "exp", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"capabilities": {"engine": engine},
+                     "objective_id": "em_bad", "handler_overrides": {}},
+        )
+        from research_runtime.memory import ResearchMemoryStore
+        store = ResearchMemoryStore(tmp_path / "research_memory.jsonl")
+        failures = [x for x in store.all() if x.entity_kind == "FailureExperience"]
+        assert failures
+        assert not [x for x in store.all() if x.entity_kind == "ExperimentResult"]

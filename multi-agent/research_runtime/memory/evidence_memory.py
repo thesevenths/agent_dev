@@ -1,0 +1,304 @@
+"""Evidence-grounded memory: real experiment facts + trusted state machine.
+
+Directive §6: the loop currently stores mostly PROPOSED question text. This
+module makes experiment facts first-class and puts promotion behind a real
+EvidenceValidator (never LLM self-report or an `origin` string).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from pydantic import BaseModel, Field
+
+from .research_memory import EvidenceProvenance, KnowledgeItem, ResearchMemoryStore
+
+_ALLOWED_TRANSITIONS = {
+    "PROPOSED": {"UNDER_TEST", "REFUTED", "INCONCLUSIVE"},
+    "UNDER_TEST": {"SUPPORTED", "REFUTED", "WEAKENED", "INCONCLUSIVE"},
+    "SUPPORTED": {"REPLICATED", "WEAKENED", "REFUTED", "SUPERSEDED"},
+    "REPLICATED": {"WEAKENED", "REFUTED", "SUPERSEDED"},
+    "WEAKENED": {"INCONCLUSIVE", "REFUTED", "SUPERSEDED"},
+    "REFUTED": {"SUPERSEDED"},
+    "INCONCLUSIVE": {"UNDER_TEST", "SUPERSEDED"},
+    "SUPERSEDED": set(),
+}
+
+
+def _sha(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+class ExperimentFact(BaseModel):
+    """A complete, verifiable experiment record in memory (§6.2)."""
+    experiment_id: str
+    hypothesis_id: str = ""
+    theory_id: str = ""
+    question_id: str = ""
+    raw_data_hash: str = ""
+    code_commit: str = ""
+    dataset_version: str = ""
+    configuration_hash: str = ""
+    engine_version: str = ""
+    evaluation_version: str = ""
+    random_seeds: tuple[int, ...] = ()
+    metrics: dict[str, float] = Field(default_factory=dict)
+    uncertainty: dict[str, float] = Field(default_factory=dict)
+    failures: tuple[str, ...] = ()
+    counterexamples: tuple[str, ...] = ()
+    applicability_conditions: tuple[str, ...] = ()
+    evidence_sha256: str = ""
+    verification_record: dict[str, Any] = Field(default_factory=dict)
+
+    def is_complete(self) -> bool:
+        # §6.2: all identity/provenance fields must be present. Shallow
+        # non-empty checks were how fake facts got promoted.
+        return bool(self.raw_data_hash and self.configuration_hash
+                    and self.dataset_version and self.engine_version
+                    and self.evaluation_version and self.experiment_id
+                    and self.code_commit and self.random_seeds and self.uncertainty)
+
+    def to_provenance(self) -> EvidenceProvenance:
+        rep_status = "REPLICATED" if self.verification_record.get(
+            "independent", False) else "NOT_REPLICATED"
+        return EvidenceProvenance(
+            evidence_id=self.evidence_sha256 or self.experiment_id,
+            replication_status=rep_status,
+            hypothesis_id=self.hypothesis_id,
+            experiment_id=self.experiment_id,
+            raw_data_hash=self.raw_data_hash,
+            code_commit=self.code_commit,
+            dataset_version=self.dataset_version,
+            configuration_hash=self.configuration_hash,
+            random_seeds=self.random_seeds,
+            engine_version=self.engine_version,
+            evaluation_version=self.evaluation_version,
+            metrics=self.metrics,
+            uncertainty=self.uncertainty,
+            counterexamples=self.counterexamples,
+            applicability_conditions=self.applicability_conditions,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+@dataclass
+class ValidationResult:
+    allowed: bool
+    target_state: str
+    reason: str
+    fact_sha256: str = ""
+
+
+class EvidenceValidator:
+    """The ONLY component allowed to promote knowledge states.
+
+    FAIL-CLOSED: without an injected `artifact_verifier`, NO promotion is
+    allowed. Non-empty strings, `origin` and LLM claims are never credentials.
+    The verifier must check raw_data_hash against a real artifact, code_commit
+    existence, config hash, and (for REPLICATED) an independent verification
+    experiment with a distinct id and matching result hash.
+    """
+
+    def __init__(
+        self,
+        artifact_verifier: Callable[[ExperimentFact, str], tuple[bool, str]] | None = None,
+    ):
+        self.artifact_verifier = artifact_verifier
+
+    def validate(
+        self, *, current: KnowledgeItem, fact: ExperimentFact,
+        target_state: str,
+    ) -> ValidationResult:
+        if target_state not in _ALLOWED_TRANSITIONS.get(current.state, set()):
+            return ValidationResult(
+                False, current.state,
+                f"illegal transition {current.state} -> {target_state}")
+        if fact.failures:
+            return ValidationResult(False, current.state,
+                                    "experiment recorded failures; promotion denied")
+        if not fact.is_complete():
+            return ValidationResult(
+                False, current.state,
+                "incomplete experiment provenance; promotion denied")
+        if not fact.metrics:
+            return ValidationResult(False, current.state,
+                                    "no metrics; promotion denied")
+        if any(not math.isfinite(v) for v in fact.metrics.values()):
+            return ValidationResult(False, current.state,
+                                    "non-finite metrics; promotion denied")
+        # Ownership check: the fact must belong to the claim being promoted.
+        if current.provenance is not None and current.provenance.experiment_id \
+                and current.provenance.experiment_id != fact.experiment_id:
+            return ValidationResult(
+                False, current.state,
+                "fact belongs to a different experiment than the claim")
+        if target_state == "REPLICATED":
+            vr = fact.verification_record
+            if not vr.get("independent", False) or not vr.get("evaluator_id") \
+                    or not vr.get("verification_experiment_id") \
+                    or not vr.get("result_hash"):
+                return ValidationResult(
+                    False, current.state,
+                    "REPLICATED needs independent verification record")
+            if str(vr.get("verification_experiment_id")) == fact.experiment_id:
+                return ValidationResult(
+                    False, current.state,
+                    "verification experiment must differ from source experiment")
+        if self.artifact_verifier is None:
+            return ValidationResult(
+                False, current.state,
+                "no artifact verifier configured; promotion is fail-closed")
+        try:
+            ok, reason = self.artifact_verifier(fact, target_state)
+        except Exception as exc:
+            return ValidationResult(False, current.state,
+                                    f"artifact verifier error: {exc}")
+        if not ok:
+            return ValidationResult(False, current.state,
+                                    f"artifact verification failed: {reason}")
+        return ValidationResult(True, target_state,
+                                "evidence validator approved", _sha(fact.to_dict()))
+
+
+class EvidenceMemory:
+    """Writes complete experiment facts into the unified ResearchMemoryStore."""
+
+    def __init__(self, store: ResearchMemoryStore, validator: EvidenceValidator | None = None):
+        self.store = store
+        self.validator = validator or EvidenceValidator()
+
+    def record_experiment(
+        self, fact: ExperimentFact, *, origin: str = "EXPERIMENT",
+    ) -> KnowledgeItem:
+        """Always append a new version; never overwrite prior records."""
+        if not fact.is_complete():
+            raise ValueError("incomplete ExperimentFact cannot enter memory")
+        prov = fact.to_provenance()
+        item = KnowledgeItem(
+            item_id=f"exp_{fact.experiment_id}_{_sha(fact.to_dict())[:8]}",
+            entity_kind="ExperimentResult",
+            claim=f"experiment {fact.experiment_id}: {json.dumps(fact.metrics, sort_keys=True)}",
+            state="UNDER_TEST",
+            confidence=0.0,
+            provenance=prov,
+            applicability=fact.applicability_conditions,
+            counterevidence=fact.counterexamples,
+            origin=origin,
+            note=json.dumps(fact.to_dict(), ensure_ascii=False, sort_keys=True)[:2000],
+        )
+        return self.store.add(item)
+
+    def promote(
+        self, *, item_id: str, fact: ExperimentFact, target_state: str,
+    ) -> KnowledgeItem:
+        current = self.store.latest(item_id)
+        if current is None:
+            raise ValueError(f"unknown knowledge item {item_id}")
+        result = self.validator.validate(current=current, fact=fact,
+                                         target_state=target_state)
+        if not result.allowed:
+            raise ValueError(f"promotion denied: {result.reason}")
+        from datetime import datetime, timezone
+        prov = fact.to_provenance()
+        audit_note = {
+            "validator_sha": result.fact_sha256,
+            "state": target_state,
+            "verification_record": fact.verification_record,
+            "fact_experiment_id": fact.experiment_id,
+        }
+        return self.store.add(current.model_copy(update={
+            "version": current.version + 1,
+            "state": target_state,
+            "parent_id": item_id,
+            "provenance": prov,
+            # REPLICATED must support cross-domain transfer (>=0.6).
+            "confidence": (0.9 if target_state == "REPLICATED"
+                           else 0.7 if target_state == "SUPPORTED"
+                           else min(1.0, current.confidence + 0.1)),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "note": json.dumps(audit_note, ensure_ascii=False, sort_keys=True)[:2000],
+        }))
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+class BM25Retriever:
+    """BM25-ranked structured retrieval over the unified memory store.
+
+    Positive and negative evidence are both returned; applicability and
+    domain filters are applied before scoring. No vector DB needed.
+    """
+
+    def __init__(self, store: ResearchMemoryStore, k1: float = 1.5, b: float = 0.75):
+        self.store = store
+        self.k1, self.b = k1, b
+
+    def retrieve(
+        self, *, query: str, domain: str | None = None,
+        require_empirical: bool = False, include_counterevidence: bool = True,
+        states: tuple[str, ...] | None = None, limit: int = 8,
+        applicability: str | None = None,
+    ) -> list[tuple[KnowledgeItem, float]]:
+        items = self.store.all()
+        if domain:
+            items = [i for i in items if i.domain in (domain, "generic")]
+        if states:
+            items = [i for i in items if i.state in states]
+        if require_empirical:
+            items = [i for i in items if i.provenance is not None
+                     and i.provenance.complete]
+        if not include_counterevidence:
+            items = [i for i in items if not i.counterevidence]
+        if applicability:
+            # Only knowledge whose stated applicability actually matches the
+            # current context may transfer -- no blind cross-domain reuse.
+            terms = _tokens(applicability)
+            items = [i for i in items
+                     if not i.applicability or
+                     any(t in _tokens(" ".join(i.applicability)) for t in terms)]
+
+        docs = [
+            _tokens(f"{i.claim} {' '.join(i.applicability)} "
+                    f"{' '.join(i.counterevidence)} {i.note[:300]} {i.entity_kind}")
+            for i in items
+        ]
+        q = _tokens(query)
+        if not q or not docs:
+            return [(i, 0.0) for i in items[:limit]]
+        avgdl = sum(len(d) for d in docs) / len(docs)
+        df: dict[str, int] = {}
+        for d in docs:
+            for t in set(d):
+                df[t] = df.get(t, 0) + 1
+        n = len(docs)
+        scored: list[tuple[KnowledgeItem, float]] = []
+        for item, d in zip(items, docs):
+            score = 0.0
+            tf: dict[str, int] = {}
+            for t in d:
+                tf[t] = tf.get(t, 0) + 1
+            dl = len(d)
+            for t in q:
+                if t not in tf:
+                    continue
+                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+                score += idf * (tf[t] * (self.k1 + 1)) / (
+                    tf[t] + self.k1 * (1 - self.b + self.b * dl / max(avgdl, 1)))
+            # Structured boost: empirical + higher status rank higher.
+            if item.provenance and item.provenance.complete:
+                score += 0.5
+            if item.state in ("SUPPORTED", "REPLICATED"):
+                score += 0.5
+            scored.append((item, score))
+        scored.sort(key=lambda x: -x[1])
+        return scored[:limit]

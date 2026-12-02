@@ -53,7 +53,7 @@ class TestAutonomousResearchIntegration:
             "Investigate capacity effects in world models",
             generate=gen, workdir=tmp_path / "run",
             budget=ResourceBudget(max_actions=10),
-            options={"objective_id": "integ_1"},
+            options={"objective_id": "integ_1", "handler_overrides": {}},
         )
         assert result.stopped_by_llm
         assert result.state.current_question == "does structure matter?"

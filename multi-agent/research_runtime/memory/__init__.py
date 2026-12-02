@@ -10,8 +10,17 @@ from .research_memory import (
     KnowledgeItem,
     ResearchMemoryStore,
 )
+from .evidence_memory import (
+    BM25Retriever,
+    EvidenceMemory,
+    EvidenceValidator,
+    ExperimentFact,
+    ValidationResult,
+)
 
 __all__ = [
     "ResearchMemoryStore", "KnowledgeItem", "EvidenceProvenance",
     "KNOWLEDGE_STATES", "EVIDENCE_ENTITY_KINDS",
+    "ExperimentFact", "EvidenceValidator", "EvidenceMemory",
+    "ValidationResult", "BM25Retriever",
 ]
