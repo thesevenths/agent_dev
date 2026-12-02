@@ -239,12 +239,8 @@ class TestThirdRoundBugRegressions:
         assert r1.stopped_by_llm
         first = (tmp_path / "evidence" / "dec_0000.json").read_text(
             encoding="utf-8")
-        # Simulate resume by appending a ledger row with turn=2 but no new budget.
-        ledger = tmp_path / "budget_ledger.jsonl"
-        import json as _json
-        with ledger.open("a", encoding="utf-8") as fh:
-            fh.write(_json.dumps({"turn": 2, "used_actions": 0,
-                                  "used_experiments": 0}) + "\n")
+        # Resume with the intact sealed ledger from run #1 (no manual edit:
+        # uns ealed rows are now correctly rejected as tampering).
         r2 = run_autonomous_research(
             "first", generate=gen_factory("SECOND_RUN_OVERWRITE"),
             workdir=tmp_path, budget=ResourceBudget(max_actions=5),
@@ -518,3 +514,24 @@ class TestFakeEvidenceRefRejected:
         out = handler_search_counterexample(ctx, d)
         assert out["verdict"] == "INCONCLUSIVE"
         assert "do not exist" in out["verdict_reason"]
+
+
+class TestP0IBudgetIntegrity:
+    def test_tampered_budget_ledger_refuses_resume(self, tmp_path):
+        gen = MockGenerate([act("DISCOVER_QUESTION", target_question="q"),
+                            act("STOP_RESEARCH")])
+        run_autonomous_research(
+            "tamper", generate=gen, workdir=tmp_path,
+            budget=ResourceBudget(max_actions=5),
+            options={"objective_id": "tamper_obj", "handler_overrides": {}})
+        ledger = tmp_path / "budget_ledger.jsonl"
+        rows = [json.loads(l) for l in ledger.read_text(encoding="utf-8").splitlines()]
+        assert rows and rows[0].get("row_sha")
+        rows[-1]["used_actions"] = 0  # tamper
+        ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n",
+                          encoding="utf-8")
+        with pytest.raises(RuntimeError, match="budget ledger"):
+            run_autonomous_research(
+                "tamper", generate=MockGenerate([act("STOP_RESEARCH")]),
+                workdir=tmp_path, budget=ResourceBudget(max_actions=5),
+                options={"objective_id": "tamper_obj", "handler_overrides": {}})

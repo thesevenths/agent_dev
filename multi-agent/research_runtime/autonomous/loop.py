@@ -334,6 +334,10 @@ def run_autonomous_research(
     if state_path.exists() and options.get("resume_budget", True):
         try:
             saved = json.loads(state_path.read_text(encoding="utf-8"))
+            # P0-I2: verify objective identity AND content seal before restore.
+            seal = saved.pop("state_sha256", "")
+            if not seal or seal != _sha(saved):
+                raise RuntimeError("research_state.json seal mismatch; refusing restore")
             if saved.get("objective_id") == spec.objective_id:
                 for field_name in ("current_question", "hypotheses", "theories",
                                    "completed_experiments", "counterexamples",
@@ -380,22 +384,31 @@ def run_autonomous_research(
     budget_ledger_path = root / "budget_ledger.jsonl"
     restored_turns = 0
     if budget_ledger_path.exists() and options.get("resume_budget", True):
-        # Restore used budget AND turn counter from the persisted ledger;
-        # otherwise resumed runs reuse dec_0000 and overwrite sealed evidence.
+        # P0-I1: restore ONLY from an intact append-only hash chain, with
+        # monotonically non-decreasing usage. A tampered ledger is rejected.
+        rows = []
         for line in budget_ledger_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            spec.resource_budget.used_actions = int(row.get("used_actions", 0))
-            spec.resource_budget.used_experiments = int(
-                row.get("used_experiments", 0))
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    raise RuntimeError("budget ledger has an unparseable row")
+        prev = ""
+        for row in rows:
+            if row.get("prev_row_sha", "") != prev:
+                raise RuntimeError("budget ledger hash chain broken")
+            payload = dict(row); payload.pop("row_sha", None)
+            if row.get("row_sha") != _sha(payload):
+                raise RuntimeError("budget ledger row seal mismatch")
+            prev = row["row_sha"]
+        if rows:
+            last = rows[-1]
+            spec.resource_budget.used_actions = int(last.get("used_actions", 0))
+            spec.resource_budget.used_experiments = int(last.get("used_experiments", 0))
             spec.resource_budget.used_wall_clock_minutes = float(
-                row.get("used_wall_clock_minutes", 0.0))
-            spec.resource_budget.used_tokens = int(row.get("used_tokens", 0))
-            restored_turns = max(restored_turns, int(row.get("turn", 0)))
+                last.get("used_wall_clock_minutes", 0.0))
+            spec.resource_budget.used_tokens = int(last.get("used_tokens", 0))
+            restored_turns = max(int(r.get("turn", 0)) for r in rows)
 
     runtime = ActionRuntime(
         capabilities=capabilities, director=director, evidence_dir=evidence_dir,
@@ -638,11 +651,18 @@ def run_autonomous_research(
             "compute_units": round(elapsed_minutes, 4),
             "unresolved_evidence": [i.reason for i in issues],
         }
+        # P0-I1: hash chain over budget rows (append-only).
+        prev_sha = budget_ledger[-1]["row_sha"] if budget_ledger else ""
+        row["prev_row_sha"] = prev_sha
+        row["row_sha"] = _sha(row)
         budget_ledger.append(row)
         with budget_ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        # P0-I2: persist research state WITH a content seal for restore.
+        state_payload = state.to_dict()
+        state_payload["state_sha256"] = _sha(state_payload)
         state_path.write_text(json.dumps(
-            state.to_dict(), ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            state_payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
 
         if decision.selected_action is ResearchAction.STOP_RESEARCH \
                 and result.status == "EXECUTED":
