@@ -88,6 +88,7 @@ class TransferResult(BaseModel):
     target_metrics: dict[str, float] = Field(default_factory=dict)
     transfer_gain: float | None = None
     applicability_conditions: tuple[str, ...] = ()
+    applicability_evidence: tuple[dict[str, Any], ...] = ()
     failure_reason: str = ""
     verdict: str = "INCONCLUSIVE"
 
@@ -99,6 +100,32 @@ class TransferResult(BaseModel):
         return v
 
 
+def _applicability_conditions(
+        evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]])         -> tuple[str, ...] | None:
+    """Validate real applicability evidence and return matched conditions.
+
+    P0-H2: a bare ``applicability_match=True`` boolean is an assertion, not
+    evidence. Each record must cite a real ref, name the matched condition and
+    carry an explicit positive match result.
+    """
+    if not isinstance(evidence, (tuple, list)) or not evidence:
+        return None
+    conditions: list[str] = []
+    for rec in evidence:
+        if not isinstance(rec, dict):
+            return None
+        ref = rec.get("evidence_ref") or rec.get("source_ref") or rec.get("ref")
+        condition = rec.get("condition")
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        if not isinstance(condition, str) or not condition.strip():
+            return None
+        if rec.get("matched") is not True:
+            return None
+        conditions.append(f"{condition.strip()} [{ref.strip()}]")
+    return tuple(conditions)
+
+
 def evaluate_transfer(
     *, source_domain: str, source_theory: str, source_evidence: tuple[str, ...],
     target_domain: str, target_baseline: float | None,
@@ -106,6 +133,7 @@ def evaluate_transfer(
     applicability_match: bool, mme: float = 0.10,
     metric_direction: str = "higher", metric_name: str = "",
     seed_records: tuple[dict[str, Any], ...] = (),
+    applicability_evidence: tuple[dict[str, Any], ...] = (),
 ) -> TransferResult:
     """A transfer only PASSES with real per-seed execution records.
 
@@ -123,10 +151,17 @@ def evaluate_transfer(
         target_metrics=dict(target_metrics or {}),
         applicability_conditions=(target_domain,),
     )
-    if not applicability_match:
-        result.failure_reason = "applicability conditions do not match target domain"
+    # P0-H2: the boolean alone is never sufficient. Require real evidence
+    # records with a citation, a named condition and an explicit match.
+    conditions = _applicability_conditions(applicability_evidence)
+    if not applicability_match or conditions is None:
+        result.failure_reason = (
+            "applicability_match boolean alone is not evidence; require "
+            "applicability_evidence records with evidence_ref, condition "
+            "and matched=True")
         result.verdict = "INCONCLUSIVE"
         return result
+    result.applicability_conditions = conditions
     # P0-H1: a default seed list is NOT execution evidence.
     if not isinstance(seed_records, (tuple, list)) or len(seed_records) < 3:
         result.failure_reason = (

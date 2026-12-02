@@ -34,6 +34,11 @@ class TestTaskSplit:
         assert len(all_ids) == len(set(all_ids))
 
 
+EVIDENCE = ({"evidence_ref": "artifact:domain-matrix#r1",
+            "condition": "target domain matches validated source precondition",
+            "matched": True},)
+
+
 def _seed_records(values, *, metric="mse", seeds=(1, 2, 3)):
     return tuple({"seed": s, "metrics": {metric: float(v)}}
                  for s, v in zip(seeds, values))
@@ -46,7 +51,8 @@ class TestTransfer:
             target_domain="finance", target_baseline=None,
             transferred_method="m", target_metrics={"mse": 0.1},
             seed_records=_seed_records((0.1, 0.1, 0.1)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "BLOCKED"
         assert "baseline" in r.failure_reason
 
@@ -56,7 +62,8 @@ class TestTransfer:
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.9},
             seed_records=_seed_records((0.9, 0.9, 0.9)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "FAIL"
         assert r.transfer_gain < 0
 
@@ -75,7 +82,8 @@ class TestTransfer:
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.3},
             seed_records=_seed_records((0.3, 0.3, 0.3)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "PASS"
         assert r.transfer_gain == pytest.approx(0.2)
 
@@ -86,15 +94,16 @@ class TestTransfer:
                 source_domain="physics", source_theory="t", source_evidence=("e1",),
                 target_domain="finance", target_baseline=0.5,
                 transferred_method="m", target_metrics={"mse": 0.1},
-                applicability_match=True, metric_direction="lower",
-                metric_name="mse", seeds=(1, 2, 3))
+                applicability_match=True, applicability_evidence=EVIDENCE,
+                metric_direction="lower", metric_name="mse", seeds=(1, 2, 3))
 
     def test_missing_seed_records_blocks(self):
         r = evaluate_transfer(
             source_domain="physics", source_theory="t", source_evidence=("e1",),
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.1},
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "BLOCKED"
         assert "per-seed" in r.failure_reason
 
@@ -104,7 +113,8 @@ class TestTransfer:
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.1},
             seed_records=_seed_records((0.1, 0.1)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "BLOCKED"
 
     def test_self_declared_metrics_cannot_fabricate_pass(self):
@@ -113,7 +123,8 @@ class TestTransfer:
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.0},
             seed_records=_seed_records((0.9, 0.9, 0.9)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "FAIL"
         assert r.target_metrics["mse"] == pytest.approx(0.9)
 
@@ -124,6 +135,46 @@ class TestTransfer:
             target_domain="finance", target_baseline=0.5,
             transferred_method="m", target_metrics={"mse": 0.1},
             seed_records=(rec, dict(rec), dict(rec)),
-            applicability_match=True, metric_direction="lower", metric_name="mse")
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
         assert r.verdict == "BLOCKED"
         assert "duplicate" in r.failure_reason
+
+
+    # ---- P0-H2 reverse tests: a boolean is not applicability evidence ----
+    def test_applicability_bool_alone_is_insufficient(self):
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.3},
+            seed_records=_seed_records((0.3, 0.3, 0.3)),
+            applicability_match=True, metric_direction="lower", metric_name="mse")
+        assert r.verdict == "INCONCLUSIVE"
+        assert "boolean alone" in r.failure_reason
+
+    def test_applicability_evidence_needs_real_ref_and_match(self):
+        for evidence in (
+            ({"evidence_ref": "", "condition": "domain match", "matched": True},),
+            ({"evidence_ref": "artifact:1", "condition": "", "matched": True},),
+            ({"evidence_ref": "artifact:1", "condition": "domain match",
+              "matched": False},),
+        ):
+            r = evaluate_transfer(
+                source_domain="physics", source_theory="t", source_evidence=("e1",),
+                target_domain="finance", target_baseline=0.5,
+                transferred_method="m", target_metrics={"mse": 0.3},
+                seed_records=_seed_records((0.3, 0.3, 0.3)),
+                applicability_match=True, applicability_evidence=evidence,
+                metric_direction="lower", metric_name="mse")
+            assert r.verdict == "INCONCLUSIVE"
+
+    def test_valid_applicability_evidence_is_recorded(self):
+        r = evaluate_transfer(
+            source_domain="physics", source_theory="t", source_evidence=("e1",),
+            target_domain="finance", target_baseline=0.5,
+            transferred_method="m", target_metrics={"mse": 0.3},
+            seed_records=_seed_records((0.3, 0.3, 0.3)),
+            applicability_match=True, applicability_evidence=EVIDENCE,
+            metric_direction="lower", metric_name="mse")
+        assert r.verdict == "PASS"
+        assert "artifact:domain-matrix#r1" in r.applicability_conditions[0]
