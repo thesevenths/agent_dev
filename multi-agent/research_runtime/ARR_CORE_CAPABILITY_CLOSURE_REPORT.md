@@ -1,7 +1,7 @@
 # ARR Core Capability Closure Report
 
 分支：`fix/arr-core-capability-closure`
-HEAD：`0463693343689ff66167511c3ebb29aff6332998`（40 位）
+HEAD：`13ef70b8d6516f495f6fa3966d1e955c717b19e9`（40 位）
 基线：`origin/main = 32ef582794253ad8f2a5c57472c377d82a8447e1`
 状态：**停在独立分支，未 merge main，未创建 PR**
 

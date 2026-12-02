@@ -1,6 +1,6 @@
 # ARR Core Capability Test Report
 
-HEAD：`0463693343689ff66167511c3ebb29aff6332998`
+HEAD：`13ef70b8d6516f495f6fa3966d1e955c717b19e9`
 执行时间：2026-12-02
 工作目录：`E:/agent_dev/multi-agent`
 
@@ -89,5 +89,5 @@ signature），真实隐藏 benchmark 效果需 E。
 ## 测试数量一致性说明
 
 历史报告曾出现 132/144，那是不同提交基线的计数；本报告唯一权威数字为
-**198 passed**（HEAD 0463693343689ff66167511c3ebb29aff6332998）。
+**198 passed**（HEAD 13ef70b8d6516f495f6fa3966d1e955c717b19e9）。
 之前提交 32ef58279 为 144 passed，9cab5fe35 为 169 passed，均已递增。
