@@ -137,16 +137,35 @@ def verdicts(*, engineering: dict[str, Any], integrity: dict[str, Any],
     }
     if transfer is not None:
         t_gates = prereg["transfer_gates"]
+        min_units = int(t_gates["min_units"])
+        mme = float(t_gates["mme"])
+        n_units = int(transfer.get("n_units", 0) or 0)
+        vs_fresh = transfer.get("arr_transfer_vs_fresh") or {}
+        vs_random = transfer.get("arr_transfer_vs_random") or {}
+        oracle = transfer.get("oracle_vs_base") or {}
+        # P0-G7: transfer is not evidence of generalization unless it BEATS
+        # the random control on at least min_units independent units. A
+        # missing/worse-than-random comparison or an underpowered unit count
+        # is INCONCLUSIVE, never PASS.
+        has_vs_random = (
+            bool(vs_random.get("significant", False))
+            and float(vs_random.get("mean", 0.0)) >= mme)
+        insufficient = bool(
+            n_units < min_units or not has_vs_random or not vs_fresh
+            or not oracle)
         t_ok = bool(
-            transfer["arr_transfer_vs_fresh"]["significant"]
-            and transfer["arr_transfer_vs_fresh"]["mean"] >= t_gates["mme"])
-        t_reject = bool(transfer["oracle_vs_base"]["mean"] < t_gates["mme"])
+            not insufficient
+            and vs_fresh.get("significant", False)
+            and float(vs_fresh["mean"]) >= mme)
+        t_reject = bool(float(oracle.get("mean", 0.0)) < mme)
         out["m3_embodied_transfer"] = (
-            "FAIL" if t_reject else ("PASS" if t_ok else "INCONCLUSIVE"))
+            "INCONCLUSIVE" if insufficient else
+            ("FAIL" if t_reject else ("PASS" if t_ok else "INCONCLUSIVE")))
         out["overall_research_capability"] = (
             "PASS" if all(v == "PASS" for k, v in out.items())
             else ("BLOCKED" if out["benchmark_integrity"] == "BLOCKED" else
-                  "FAIL" if (causal_reject or t_reject) else "INCONCLUSIVE"))
+                  "FAIL" if (causal_reject or (t_reject and not insufficient))
+                  else "INCONCLUSIVE"))
     else:
         out["overall_research_capability"] = (
             "PASS" if all(v == "PASS" for v in out.values()) else "INCONCLUSIVE")

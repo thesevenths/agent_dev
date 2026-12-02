@@ -134,12 +134,64 @@ def test_evidence_quality_and_verdicts():
     transfer = {k: {"mean": 0.1, "ci95": [0.02, 0.18], "significant": True,
                     "holm_p": 0.02} for k in
                 ("arr_transfer_vs_fresh", "arr_transfer_vs_random", "oracle_vs_base")}
+    transfer["n_units"] = 10
     v = evaluation.verdicts(
         engineering={"n_cases": 48, "ok": True}, integrity={"gt": True},
         diag=diag, causal=stat, transfer=transfer, prereg=prereg)
     assert v["engineering"] == "PASS"
     assert v["m1_diagnosis"] == "PASS"
     assert v["overall_research_capability"] == "PASS"
+
+
+def test_transfer_without_vs_random_is_inconclusive():
+    """P0-G7: a missing vs_random control cannot yield PASS."""
+    prereg = freeze_prereg("ARR_03_TEST_PREREG_G7A.json")
+    stat = {k: {"mean": 0.1, "significant": True}
+            for k in ("candidate_vs_base", "candidate_vs_random", "oracle_vs_base")}
+    stat["n_units"] = 10
+    diag = {k: {"accuracy": 0.8 if k == "arr" else 0.3,
+                "ece": 0.05 if k == "arr" else 0.4,
+                "brier": 0.1 if k == "arr" else 0.5,
+                "top2_accuracy": 0.9 if k == "arr" else 0.4}
+            for k in ("arr", "rule", "random", "shuffled", "oracle")}
+    transfer = {
+        "n_units": 10,
+        "arr_transfer_vs_fresh": {"mean": 0.1, "significant": True},
+        "oracle_vs_base": {"mean": 0.1, "significant": True},
+        # arr_transfer_vs_random deliberately absent
+    }
+    v = evaluation.verdicts(
+        engineering={"n_cases": 48, "ok": True}, integrity={"gt": True},
+        diag=diag, causal=stat, transfer=transfer, prereg=prereg)
+    assert v["m3_embodied_transfer"] == "INCONCLUSIVE"
+    assert v["overall_research_capability"] == "INCONCLUSIVE"
+
+
+def test_transfer_below_min_units_or_worse_than_random_is_inconclusive():
+    """P0-G7: n=2 and/or worse-than-random cannot yield PASS."""
+    prereg = freeze_prereg("ARR_03_TEST_PREREG_G7B.json")
+    stat = {k: {"mean": 0.1, "significant": True}
+            for k in ("candidate_vs_base", "candidate_vs_random", "oracle_vs_base")}
+    stat["n_units"] = 10
+    diag = {k: {"accuracy": 0.8 if k == "arr" else 0.3,
+                "ece": 0.05 if k == "arr" else 0.4,
+                "brier": 0.1 if k == "arr" else 0.5,
+                "top2_accuracy": 0.9 if k == "arr" else 0.4}
+            for k in ("arr", "rule", "random", "shuffled", "oracle")}
+    for n_units, vs_random_mean in ((2, 0.1), (10, -0.2)):
+        transfer = {
+            "n_units": n_units,
+            "arr_transfer_vs_fresh": {"mean": 0.1, "significant": True},
+            # Significant but NEGATIVE: worse than random.
+            "arr_transfer_vs_random": {"mean": vs_random_mean,
+                                       "significant": True},
+            "oracle_vs_base": {"mean": 0.1, "significant": True},
+        }
+        v = evaluation.verdicts(
+            engineering={"n_cases": 48, "ok": True}, integrity={"gt": True},
+            diag=diag, causal=stat, transfer=transfer, prereg=prereg)
+        assert v["m3_embodied_transfer"] == "INCONCLUSIVE"
+        assert v["overall_research_capability"] == "INCONCLUSIVE"
 
 
 def test_knowledge_transfer_excludes_unverified():

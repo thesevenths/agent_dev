@@ -95,11 +95,18 @@ def build_knowledge_from_m2(m2_cases: list[dict[str, Any]],
         items.append(ResearchKnowledge(
             knowledge_id="K_" + sha256_json(cause)[:10],
             scientific_mechanism=cause,
-            evidence=[f"M2 oracle normalized improvement n={s['n']} mean={s['mean']:.4f}"],
+            # P0-E6: this "cause" came from c["truth"]["cause"] and the
+            # intervention from a pre-registered ORACLE table -- the target
+            # arm was given GT. NEVER label it verified scientific knowledge.
+            evidence=[f"M2 ORACLE-GT normalized improvement n={s['n']} "
+                      f"mean={s['mean']:.4f} (GT-leaked, not agent-discovered)"],
             intervention=oracle_intervention_by_cause.get(cause, {}),
             before_after={"before": 1.0, "after": 1.0 - s["mean"]},
             confidence=min(0.95, max(0.5, s["mean"])),
-            verification_status="M2_VERIFIED_CI_POSITIVE",
+            verification_status="GT_LEAKED_M2_ORACLE",
+            limitations=["target arm was injected with ground-truth cause "
+                         "and oracle intervention table; cannot support "
+                         "scientific transfer or generalization claims"],
             applicability="dynamics-model failure via registered intervention",
             limitations=["transfer to Reacher must be re-verified in M3"],
         ))

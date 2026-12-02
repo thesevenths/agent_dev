@@ -59,6 +59,10 @@ def build_knowledge_from_m2(*, verified_units: list[dict[str, Any]],
     """
     out: list[ResearchKnowledge] = []
     for unit in verified_units:
+        # P0-E6: GT-leaked units must never become verified knowledge.
+        if unit.get("gt_leaked") or str(unit.get("verification_status", "")).startswith(
+                "GT_LEAKED"):
+            continue
         eff = float(unit.get("mean_improvement", 0.0))
         lo = float(unit.get("ci_low", -1.0))
         if eff < min_effect or lo <= 0:
