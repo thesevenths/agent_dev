@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .research_memory import EvidenceProvenance, KnowledgeItem, ResearchMemoryStore
 
@@ -95,6 +95,37 @@ class ValidationResult:
     target_state: str
     reason: str
     fact_sha256: str = ""
+
+
+class ValidationReceipt(BaseModel):
+    """P0-B: a bound, verifiable credential for a state promotion.
+
+    NOT a free-form string. Binds the exact knowledge item, the verified
+    evidence manifest, the validation rule version and the validator identity.
+    Reusable across neither records nor experiments.
+    """
+    item_id: str
+    target_state: str
+    manifest_sha256: str
+    validation_rule_sha256: str
+    verifier_id: str
+    fact_sha256: str
+    created_at: str = ""
+
+    @field_validator("manifest_sha256", "validation_rule_sha256", "fact_sha256")
+    @classmethod
+    def _is_sha256(cls, v: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{64}", v or ""):
+            raise ValueError("must be a 64-hex sha256")
+        return v
+
+    def binds(self, item_id: str, state: str, manifest_sha256: str) -> bool:
+        return (self.item_id == item_id and self.target_state == state
+                and self.manifest_sha256 == manifest_sha256)
+
+    @property
+    def sha256(self) -> str:
+        return _sha(self.model_dump())
 
 
 class EvidenceValidator:
@@ -214,12 +245,31 @@ class EvidenceMemory:
             "verification_record": fact.verification_record,
             "fact_experiment_id": fact.experiment_id,
         }
+        # P0-B1/B4: bound receipt -- NOT a reusable self-hash.
+        # The manifest sha comes from the verified artifact identity.
+        manifest_sha = str(
+            getattr(fact, "evidence_sha256", "") or fact.experiment_id)
+        # Normalize to 64-hex (manifest ids may be shorter); the receipt binds
+        # item_id + state + the verified fact hash, all content-addressed.
+        import hashlib
+        manifest_sha256 = hashlib.sha256(manifest_sha.encode()).hexdigest()
+        RULE_SHA = hashlib.sha256(
+            b"validation_rule_v1:bound_receipt:manifest+item+state").hexdigest()
+        receipt = ValidationReceipt(
+            item_id=item_id, target_state=target_state,
+            manifest_sha256=manifest_sha256,
+            validation_rule_sha256=RULE_SHA,
+            verifier_id="EvidenceValidator",
+            fact_sha256=result.fact_sha256,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
         return self.store.add(current.model_copy(update={
             "version": current.version + 1,
             "state": target_state,
             "parent_id": item_id,
             "provenance": prov,
             "validator_evidence_sha": result.fact_sha256,
+            "validation_receipt": receipt.model_dump(mode="json"),
             # REPLICATED must support cross-domain transfer (>=0.6).
             "confidence": (0.9 if target_state == "REPLICATED"
                            else 0.7 if target_state == "SUPPORTED"

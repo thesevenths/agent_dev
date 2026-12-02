@@ -91,6 +91,12 @@ class KnowledgeItem(BaseModel):
     # Set ONLY by EvidenceValidator after artifact verification. An origin
     # string ("EXPERIMENT"/"LLM") is never a promotion credential.
     validator_evidence_sha: str = ""
+    # P0-B: bound receipt (serialized ValidationReceipt). A bare string is
+    # NOT a credential; SUPPORTED/REPLICATED require a well-formed bound receipt.
+    validation_receipt: dict[str, Any] = Field(default_factory=dict)
+    # P0-B2: append-only integrity chain.
+    row_sha256: str = ""
+    prev_row_sha256: str = ""
 
     @field_validator("entity_kind")
     @classmethod
@@ -114,26 +120,68 @@ class ResearchMemoryStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._items: list[KnowledgeItem] = []
+        self.integrity_ok = True
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     self._items.append(KnowledgeItem(**json.loads(line)))
+            # P0-B2: a broken/tampered chain is NOT silently trusted.
+            self.integrity_ok = self.verify_integrity()
+            if not self.integrity_ok:
+                raise ValueError(
+                    f"research memory integrity chain broken at {self.path}; "
+                    "refusing to load tampered history")
 
     def add(self, item: KnowledgeItem) -> KnowledgeItem:
         # VERIFIED is intentionally not in KNOWLEDGE_STATES.
-        # P0-E: NO caller may write a promoted state directly. Only a
-        # validator_evidence_sha (set by EvidenceValidator after verifying
-        # real artifacts) grants SUPPORTED/REPLICATED. `origin` is metadata,
-        # never a credential -- "EXPERIMENT" as a string proves nothing.
-        if item.state in ("SUPPORTED", "REPLICATED") and not item.validator_evidence_sha:
-            raise ValueError(
-                f"{item.state} requires validator_evidence_sha from "
-                "EvidenceValidator; origin string is not a credential")
+        # P0-B1/B4: promoted states require a BOUND ValidationReceipt, not a
+        # bare string. The receipt must bind this exact item_id + state and a
+        # 64-hex manifest sha. `origin` and free-form strings prove nothing.
+        if item.state in ("SUPPORTED", "REPLICATED"):
+            self._require_valid_receipt(item)
+
+        # P0-B2: append-only integrity chain. row_sha covers ALL fields except
+        # itself; prev_row_sha links to the last persisted row.
+        prev = self._items[-1].row_sha256 if self._items else ""
+        item = item.model_copy(update={"prev_row_sha256": prev})
+        payload = item.model_dump(mode="json")
+        payload.pop("row_sha256", None)
+        item = item.model_copy(update={"row_sha256": _sha(payload)})
         self._items.append(item)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
                                 sort_keys=True) + "\n")
         return item
+
+    def _require_valid_receipt(self, item: KnowledgeItem) -> None:
+        import re
+        r = item.validation_receipt or {}
+        required = ("item_id", "target_state", "manifest_sha256",
+                    "validation_rule_sha256", "verifier_id", "fact_sha256")
+        if not all(r.get(k) for k in required):
+            raise ValueError(
+                f"{item.state} requires a bound ValidationReceipt with {required}")
+        if r.get("item_id") != item.item_id or r.get("target_state") != item.state:
+            raise ValueError("ValidationReceipt does not bind this item/state")
+        for k in ("manifest_sha256", "validation_rule_sha256", "fact_sha256"):
+            if not re.fullmatch(r"[0-9a-f]{64}", str(r.get(k, ""))):
+                raise ValueError(f"ValidationReceipt.{k} is not sha256")
+        if not item.validator_evidence_sha or \
+                item.validator_evidence_sha != r["fact_sha256"]:
+            raise ValueError("validator_evidence_sha must equal receipt.fact_sha256")
+
+    def verify_integrity(self) -> bool:
+        """P0-B2: re-verify the append-only hash chain over all rows."""
+        prev = ""
+        for item in self._items:
+            if item.prev_row_sha256 != prev:
+                return False
+            payload = item.model_dump(mode="json")
+            row_sha = payload.pop("row_sha256", "")
+            if row_sha != _sha(payload):
+                return False
+            prev = row_sha
+        return True
 
     def latest(self, item_id: str) -> KnowledgeItem | None:
         for item in reversed(self._items):

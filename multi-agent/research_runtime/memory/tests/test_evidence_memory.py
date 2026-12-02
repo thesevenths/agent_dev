@@ -33,6 +33,15 @@ def _fact(**kw):
     return ExperimentFact(**base)
 
 
+def _receipt(item_id="k1", state="SUPPORTED"):
+    """A well-formed bound ValidationReceipt fixture (64-hex fields)."""
+    return {
+        "item_id": item_id, "target_state": state,
+        "manifest_sha256": "a" * 64, "validation_rule_sha256": "b" * 64,
+        "verifier_id": "EvidenceValidator", "fact_sha256": "c" * 64,
+    }
+
+
 class TestExperimentFact:
     def test_complete_fact_enters_memory(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "mem.jsonl")
@@ -115,7 +124,7 @@ class TestBM25Retrieval:
         store.add(KnowledgeItem(
             item_id="k1", entity_kind="ScientificFinding",
             claim="method works", origin="EXPERIMENT", state="SUPPORTED",
-            validator_evidence_sha="validated",
+            validator_evidence_sha="c" * 64, validation_receipt=_receipt(),
             counterevidence=("counterexample X",)))
         assert len(BM25Retriever(store).retrieve(query="method")) == 1
         assert BM25Retriever(store).retrieve(

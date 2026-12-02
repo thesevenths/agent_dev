@@ -16,11 +16,12 @@ from .evidence_memory import (
     EvidenceValidator,
     ExperimentFact,
     ValidationResult,
+    ValidationReceipt,
 )
 
 __all__ = [
     "ResearchMemoryStore", "KnowledgeItem", "EvidenceProvenance",
     "KNOWLEDGE_STATES", "EVIDENCE_ENTITY_KINDS",
     "ExperimentFact", "EvidenceValidator", "EvidenceMemory",
-    "ValidationResult", "BM25Retriever",
+    "ValidationResult", "ValidationReceipt", "BM25Retriever",
 ]
