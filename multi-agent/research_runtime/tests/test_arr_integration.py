@@ -125,7 +125,7 @@ class TestRSIIntegration:
             baseline_harness={"score": 0.5},
             evolution_tasks=[{"id": "e1"}],
             promotion_tasks=[{"id": "p1"}],
-            hidden_tasks=[{"id": "h1"}],
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}],
             evaluator=lambda tasks, h, seed: h.get("score", 0.5),
             improver=None,
         )

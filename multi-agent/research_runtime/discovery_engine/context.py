@@ -22,9 +22,11 @@ def _resolve(value: Any) -> list[Any]:
             n_required = sum(1 for p in params.values()
                              if p.default is inspect.Parameter.empty and
                              p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
-            v = value({}) if n_required >= 1 else value()
         except (ValueError, TypeError):
-            v = value()  # builtins without introspectable signature
+            n_required = 0  # builtin without introspectable signature
+        # Call EXACTLY ONCE. Providers may have side effects; a TypeError
+        # raised inside the provider is NOT a signature mismatch.
+        v = value({}) if n_required >= 1 else value()
     else:
         v = value
     if isinstance(v, dict):

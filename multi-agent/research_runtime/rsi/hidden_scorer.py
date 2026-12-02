@@ -34,10 +34,14 @@ for c in cases:
     # A hidden case may declare which capability it probes and a threshold;
     # the child scores whether the REAL ARR run's structured capability vector
     # meets it. No case content ever leaves this process.
-    key = c.get("metric", "overall")
-    threshold = float(c.get("threshold", 0.0))
-    v = float(metrics.get(key, 0.0))
-    per.append(1.0 if v >= threshold else 0.0)
+    key = c.get("metric")
+    threshold = c.get("threshold")
+    if not key or threshold is None or key not in metrics:
+        # An unspecified case/metric/threshold cannot be scored; a zero here
+        # prevents fabricated PASS from empty capability vectors.
+        per.append(0.0)
+        continue
+    per.append(1.0 if float(metrics[key]) >= float(threshold) else 0.0)
 mean = sum(per) / len(per) if per else 0.0
 out = {"score": mean, "n": len(per), "signature": hashlib.sha256(
     json.dumps({"score": mean, "n": len(per), "nonce": p.get("nonce", "")},

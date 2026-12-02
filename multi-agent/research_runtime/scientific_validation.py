@@ -153,7 +153,14 @@ def execute_counterexperiment(
             spec=spec, state=CounterexampleState.INCONCLUSIVE,
             metrics=metrics, raw_evidence=result,
             verdict_reason="engine did not report primary_metric in metrics")
-    baseline = float(result.get("baseline", 0.0))
+    # A missing baseline is NOT zero -- treating it as zero makes any
+    # positive metric a fake CONFIRMED counterexample.
+    if "baseline" not in result or result["baseline"] is None:
+        return ValidationExecution(
+            spec=spec, state=CounterexampleState.INCONCLUSIVE,
+            metrics=metrics, raw_evidence=result,
+            verdict_reason="engine did not report baseline; cannot judge")
+    baseline = float(result["baseline"])
     treatment = float(metrics[primary_name])
     direction = str(result.get("metric_direction", "lower")).lower()
     # Counterexample confirms when the treatment FAILS to beat baseline in

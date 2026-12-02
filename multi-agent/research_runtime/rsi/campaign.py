@@ -233,6 +233,17 @@ def run_recursive_harness_rsi_campaign(
     out.mkdir(parents=True, exist_ok=True)
     # P0-C: hidden cases go into a process-isolated scorer; no evaluator,
     # improver or Director gets a case reference.
+    # §3.6: hidden tasks and their thresholds must be FROZEN before the
+    # experiment. Runtime-defaulted thresholds would let cases pass with
+    # zero capability evidence.
+    malformed_hidden = [
+        h for h in hidden_tasks
+        if not h.get("metric") or h.get("threshold") is None
+    ]
+    if hidden_tasks and malformed_hidden:
+        raise ValueError(
+            "hidden tasks must declare an explicit metric and threshold; "
+            f"malformed: {malformed_hidden}")
     hidden = HiddenScorer(hidden_tasks, cfg.terminal_generation or 0)
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))

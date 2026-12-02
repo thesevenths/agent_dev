@@ -38,7 +38,7 @@ def _run(tmp_path, harness=None, evaluator=None, spec=None, cfg=None):
         baseline_harness=harness or {"score": 0.5},
         evolution_tasks=[{"id": "e1"}],
         promotion_tasks=[{"id": "p1"}],
-        hidden_tasks=[{"id": "h1"}],
+        hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}],
         evaluator=evaluator or _evaluator,
         improver_spec=spec,
     )
@@ -160,7 +160,7 @@ class TestDirectiveFalsePositiveCases:
             root=tmp_path, config=_cfg(),
             baseline_harness={"score": 0.5},
             evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
-            hidden_tasks=[{"id": "h1"}], evaluator=_evaluator,
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}], evaluator=_evaluator,
             improver=same_callable,
         )
         assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
@@ -238,7 +238,7 @@ class TestFalsePositiveChannelsClosed:
             root=tmp_path,
             baseline_harness={"score": 0.5},
             evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
-            hidden_tasks=[{"id": "h1"}], evaluator=ev,
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}], evaluator=ev,
             improver_spec=ImproverSpec(rules=("regularisation_tune",)),
         )
         assert r.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] == "INCONCLUSIVE"
@@ -263,7 +263,7 @@ class TestFalsePositiveChannelsClosed:
             root=tmp_path,
             baseline_harness={"score": 0.5},
             evolution_tasks=[{"id": "e1"}], promotion_tasks=[{"id": "p1"}],
-            hidden_tasks=[{"id": "h1"}], evaluator=ev,
+            hidden_tasks=[{"id": "h1", "metric": "overall", "threshold": 0.55}], evaluator=ev,
             improver_spec=ImproverSpec(rules=("experience_context",)),
         )
         assert r.verdicts.get("HARNESS_OPTIMIZATION_VALIDATED") != "PASS"
@@ -356,12 +356,13 @@ class TestP0CIntegration:
     def test_hidden_scorer_is_process_isolated(self, tmp_path):
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.arr_capability_evaluator import CapabilityScores
-        s = HiddenScorer([{"id": "SECRET_CASE", "metric": "overall"}], 2)
+        s = HiddenScorer([{"id": "SECRET_CASE", "metric": "overall",
+                           "threshold": 0.5}], 2)
         assert s.cases_accessible() is False
         assert "SECRET_CASE" not in repr(s)
         out = s.score(generation=2, arm="A", seed=1,
                       capability_scores=CapabilityScores(scores={"overall": 0.8}))
-        assert out["score"] == 1.0  # 0.8 >= default threshold 0
+        assert out["score"] == 1.0  # 0.8 >= threshold 0.5
         assert len(out["signature"]) == 64
         with pytest.raises(RuntimeError, match="already queried"):
             s.score(generation=2, arm="A", seed=1,

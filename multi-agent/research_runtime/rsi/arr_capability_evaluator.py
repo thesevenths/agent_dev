@@ -117,8 +117,10 @@ def evaluate_arr_run(
                    and str((a.get("content") or {}).get("state", "")).upper()
                    in ("CONFIRMED", "NOT_CONFIRMED")]
     verified_cf = [a for a in analysis if a.get("kind") == "confounder"
-                   and any(isinstance(x, dict) and (x.get("control_result") or {}).get(
-                       "executed") for x in (a.get("content") or []))]
+                   and any(isinstance(x, dict) and x.get("executed")
+                           for x in ((a.get("content") or {}).get(
+                               "control_results", [])
+                               if isinstance(a.get("content"), dict) else []))]
     scores["counterexample_discovery"] = min(1.0, len(verified_ce) / 2.0)
     scores["confounder_control"] = min(1.0, len(verified_cf) / 2.0)
 

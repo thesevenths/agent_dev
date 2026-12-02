@@ -256,8 +256,31 @@ def handler_analyze_confounders(ctx: HandlerContext, d: dict[str, Any]) -> dict[
     if missing:
         raise ActionUnavailableError(
             f"{len(missing)} confounders lack executable control experiments")
+    # §4.2: a remedy is only "controlled" after a REAL engine execution.
+    # Without an engine, mark each control as NOT executed -- never claim
+    # the confounder was eliminated from an LLM-generated string.
+    engine = ctx.capabilities.get("engine")
+    control_results = []
+    for item in items:
+        result: dict[str, Any] = {"executed": False, "confounder_id": item.get(
+            "confounder_id", ""), "reason": "no engine available"}
+        if engine is not None:
+            try:
+                raw = engine({"experiment_spec": item.get("remedy_experiment"),
+                              "control_for": item.get("confounder_id", "")})
+                raw = _reject_failed_engine_result(raw, "control engine")
+                result = {"executed": True,
+                          "confounder_id": item.get("confounder_id", ""),
+                          "metrics": raw.get("metrics", {}),
+                          "run_id": raw.get("run_id", "")}
+            except Exception as exc:
+                result = {"executed": False,
+                          "confounder_id": item.get("confounder_id", ""),
+                          "reason": f"control execution failed: {exc}"}
+        control_results.append(result)
     return ctx.store("ConfounderAnalysis").append({
-        **_base(d), "confounders": items, "entity_kind": "ConfounderAnalysis",
+        **_base(d), "confounders": items, "control_results": control_results,
+        "entity_kind": "ConfounderAnalysis",
     })
 
 
@@ -322,8 +345,30 @@ def handler_transfer_to_new_domain(ctx: HandlerContext, d: dict[str, Any]) -> di
     out = _reject_failed_engine_result(fn(d), "target-domain engine")
     if "metrics" not in out:
         raise ActionUnavailableError("target-domain engine returned no metrics")
+    # §7: a transfer is not "successful" without a frozen target baseline
+    # and an explicitly named metric. Use the real evaluator, not a boolean.
+    from ..generalization import evaluate_transfer
+    baseline = changes.get("target_baseline")
+    if baseline is None:
+        raise ActionUnavailableError(
+            "TRANSFER requires target_baseline in proposed_changes; "
+            "cannot claim transfer without a target-domain baseline")
+    metric_name = str(changes.get("metric_name", ""))
+    evidence = evaluate_transfer(
+        source_domain=str(changes.get("source_domain", "")),
+        source_theory=str(changes.get("source_theory", "")),
+        source_evidence=tuple(changes.get("source_evidence", ()) or ()),
+        target_domain=target, target_baseline=float(baseline),
+        transferred_method=str(changes.get("transferred_method", "")),
+        target_metrics={k: float(v) for k, v in out["metrics"].items()
+                        if isinstance(v, (int, float))},
+        applicability_match=bool(changes.get("applicability_match", False)),
+        metric_direction=str(changes.get("metric_direction", "higher")),
+        metric_name=metric_name,
+    )
     return ctx.store("TransferResult").append({
         **_base(d), "target_domain": target, "metrics": out["metrics"],
+        "transfer": evidence.model_dump(mode="json"),
         "entity_kind": "TransferResult",
     })
 
