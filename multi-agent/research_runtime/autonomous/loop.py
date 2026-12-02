@@ -110,9 +110,14 @@ class ResearchState:
                 if isinstance(item, dict) and item.get("type"):
                     self.confounders.append(str(item["type"]))
             if items:
+                # Keep control_results in a dict so the capability evaluator
+                # can detect REAL control execution (a bare list lost it).
                 self.analysis_results.append({
                     "kind": "confounder", "decision_id": decision.decision_id,
-                    "content": list(items),
+                    "content": {
+                        "confounders": list(items),
+                        "control_results": list(p.get("control_results", ()) or ()),
+                    },
                 })
         elif writes == "analysis":
             self.analysis_results.append({

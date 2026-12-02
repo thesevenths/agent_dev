@@ -391,3 +391,21 @@ class TestP0CIntegration:
                                  "competing_theory_discrimination",
                                  "unseen_task_generalization"}
         assert s.scores["unseen_task_generalization"] == 0.0  # hidden not visible here
+
+
+class TestConfounderCapabilityLink:
+    def test_real_control_result_reaches_capability_score(self, tmp_path):
+        from research_runtime.rsi.arr_capability_evaluator import evaluate_arr_run
+        class S:
+            analysis_results = [{
+                "kind": "confounder",
+                "content": {"confounders": [{"type": "X"}],
+                            "control_results": [{"executed": True}]},
+            }]
+            failures = []
+            completed_experiments = []
+        class R:
+            state = S(); turns = 1; unresolved_evidence = []
+            def to_dict(self): return {}
+        scores = evaluate_arr_run(result=R())
+        assert scores.scores["confounder_control"] == 0.5
