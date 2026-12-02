@@ -1,0 +1,45 @@
+# FINAL Acceptance Report — ARR Full-Repo Audit & P0/P1 Repair
+
+Branch: `fix/arr-core-capability-closure`
+Baseline: `fece08c9f4f906ce1a9cba3a6fddc14563e1ba1c` (frozen, see SOURCE_MANIFEST.json)
+Working HEAD: see `git rev-parse HEAD` at read time (report ships with code).
+
+## Verdict definitions
+
+- **STATIC_PASS**: source-level behavior verified by deterministic tests.
+- **DYNAMIC_PASS**: requires REAL LLM + SciNet++ execution. **NOT ACHIEVED** (BLOCKED).
+- **BLOCKED**: required external trust root / real dependency unavailable.
+- **INCONCLUSIVE**: mechanism implemented, scientific effect unproven.
+- **FAIL**: adversarial test shows a bypass remains.
+
+## Final status
+
+| Dimension | Status | Evidence |
+|---|---|---|
+| Full-repo static audit | STATIC_PASS | 3 independent agents + lead; FINAL_SOURCE_AUDIT.md |
+| Baseline freeze (8 manifests) | STATIC_PASS | SOURCE_MANIFEST/HASHES/ENV/DEPS/TEST_INVENTORY/STATUS_*/CALL_GRAPH |
+| Frozen gap register | STATIC_PASS | FINAL_P0_P1_GAP_REGISTER.md (40 P0, 20+ P1) |
+| P0-B state credential + hash chain | STATIC_PASS | bound ValidationReceipt, chain reload, 3 adversarial tests |
+| P0-C replication + power | STATIC_PASS | resolver required, >=3 seeds + uncertainty |
+| P0-D1/D3 overrides + plan gate | STATIC_PASS | allowlist + approved plan, 2 adversarial tests |
+| P0-E hidden task dispatch | STATIC_PASS | HiddenTask strips answer/rubric, bundle scoring, self-score ignored |
+| P0-E5/E6 GT leakage | STATIC_PASS | oracle-identical detection → INCONCLUSIVE; GT-leaked knowledge rejected |
+| P0-F capability contract | STATIC_PASS | evaluate_capability wired; science stays INCONCLUSIVE w/o verifier |
+| P0-G4 z/t statistic | STATIC_PASS | Student-t critical; n<3 never significant |
+| P0-I budget/state integrity | STATIC_PASS | hash chain + seal on restore, tamper rejected |
+| P0-J/K1/K2 action contracts | STATIC_PASS | real counterexample, bound verification, strategy diff |
+| P0-A1/A2 execution trust root | **BLOCKED** | self-attestation loop; needs server-signed run-id + external evaluator. No HSM/service in env. |
+| Real LLM E2E | **BLOCKED** | LLM_API_KEY unset |
+| Real SciNet++ E2E | **BLOCKED** | torch absent, SCINET_PYTHON unset |
+| RSI four-arm real comparison | **INCONCLUSIVE** | protocol implemented; real runs blocked |
+| Scientific capability certification | **INCONCLUSIVE** | no independent scientific evaluator available |
+
+## Honest conclusion
+
+Engineering repair is **substantially complete** for all P0 defects that can be
+fixed in pure software. 6 P0 items (execution identity/self-attestation and
+oracle-leakage design) require an external trust root or experiment redesign and
+are explicitly **BLOCKED**, not papered over. No scientific capability is claimed
+as PASS without independent evidence.
+
+**Engineering closure ≠ autonomous-research capability certification.**
