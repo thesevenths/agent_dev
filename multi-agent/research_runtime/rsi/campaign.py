@@ -309,6 +309,10 @@ def run_recursive_harness_rsi_campaign(
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
     arr_runner_calls = [0]  # mutable counter; mutated at terminal scoring
+    # P0-3: independent scientific eligibility evidence, kept SEPARATE from
+    # engineering statistics. Never derived from status/score alone.
+    scientific_judgments: list[dict[str, Any]] = []
+    execution_verified_flags: list[bool] = []
 
     # Default ImproverSpec has at least one REAL rule. With an empty spec the
     # proposed harness equals the frozen harness (NO_CHANGE) forever, so
@@ -662,6 +666,14 @@ def run_recursive_harness_rsi_campaign(
                             if usable:
                                 terminal_hidden_scores[(tid, seed)] = float(
                                     scored["score"])
+                                # P0-3: carry EVERY judgment for the independent
+                                # eligibility gate (screening never becomes PASS).
+                                for j in (scored.get("scientific_quality") or []):
+                                    if isinstance(j, dict):
+                                        scientific_judgments.append(
+                                            {"arm": arm, "seed": seed, **j})
+                                execution_verified_flags.append(bool(
+                                    scored.get("execution_verified")))
                             result.hidden_access_ledger.append({
                                 "arm": arm, "seed": seed, "generation": gen,
                                 "task_id": tid,
@@ -907,6 +919,17 @@ def run_recursive_harness_rsi_campaign(
             "PASS" if causal.decision == "PROMOTE" else "INCONCLUSIVE")
         result.verdicts["STRATEGY_CHANGED"] = "PASS"
 
+    # P0-3: scientific capability is judged ONLY by independently verified
+    # evidence -- never by engineering PASS, status, usable, or score alone.
+    from .scientific_quality import scientific_eligibility
+    eligibility = scientific_eligibility(
+        scientific_judgments,
+        execution_verified=bool(execution_verified_flags)
+        and all(execution_verified_flags),
+        blind_review_completed=False,  # no independent blind panel in this runtime
+    )
+    result.statistical_report["scientific_eligibility"] = eligibility
+    result.verdicts["SCIENTIFIC_CAPABILITY"] = eligibility["verdict"]
     result.verdicts["SCIENTIFIC_FINDING"] = "INCONCLUSIVE"
     # §3.1 / directive-1: a harness-only evaluator does NOT measure ARR's
     # research capability. Without a real arr_runner, capability verdicts

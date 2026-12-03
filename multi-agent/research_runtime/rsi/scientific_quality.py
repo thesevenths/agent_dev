@@ -358,3 +358,69 @@ def blind_review_metric(name: str) -> dict[str, Any]:
             "assessment_basis": "BLIND_REVIEW_REQUIRED",
             "assessed_n": 0, "inconclusive_n": 1, "excluded_n": 0,
             "evidence_refs": []}
+
+
+def scientific_eligibility(
+    judgments: list[dict[str, Any]], *,
+    execution_verified: bool = False,
+    blind_review_completed: bool = False,
+) -> dict[str, Any]:
+    """P0-3: the SINGLE, non-bypassable gate for scientific capability.
+
+    Invariants:
+      * SCREENING_ONLY / STRUCTURAL_SCREENING (even score=1.0) NEVER eligible.
+      * ASSESSED is eligible ONLY with independent evidence verification.
+      * INCONCLUSIVE / SCORING_FAILED are excluded, never counted as 0.
+      * No independently verified execution => no scientific capability.
+      * Blind-review metrics require a completed independent blind review.
+    """
+    eligible: list[float] = []
+    excluded: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    for j in judgments or []:
+        if not isinstance(j, dict):
+            excluded.append({"metric": "", "reason": "malformed_judgment"})
+            continue
+        metric = str(j.get("metric", ""))
+        status = str(j.get("status", ""))
+        basis = str(j.get("assessment_basis", ""))
+        ind_ver = j.get("independently_verified")
+        ev_verdict = str((j.get("criteria") or {}).get(
+            "external_verification", ""))
+        rec = j.get("score")
+        reason = ""
+        if status in ("SCREENING_ONLY", "STRUCTURAL_SCREENING"):
+            reason = "screening_only_never_eligible"
+        elif status == "INCONCLUSIVE" or rec is None:
+            reason = "inconclusive_or_no_score"
+        elif status == "ASSESSED":
+            if basis not in ("INDEPENDENT_RESOLVER", "INDEPENDENT_BLIND_REVIEW"):
+                reason = "assessed_without_independent_basis"
+            elif ind_ver is not True and ev_verdict != "VERIFIED":
+                reason = "assessed_without_independent_verification"
+            elif metric in BLIND_REVIEW_METRICS and not blind_review_completed:
+                reason = "blind_review_required"
+            elif not isinstance(rec, (int, float)):
+                reason = "non_numeric_score"
+            else:
+                eligible.append(float(rec))
+        else:
+            reason = "unrecognized_status"
+        if reason:
+            excluded.append({"metric": metric, "reason": reason, "score": rec})
+    if not execution_verified:
+        reasons.append("no_verified_execution")
+    if not eligible:
+        reasons.append("no_eligible_judgments")
+    return {
+        "eligible_n": len(eligible),
+        "excluded_n": len(excluded),
+        "eligible_scores": eligible,
+        "eligible_mean": (sum(eligible) / len(eligible)) if eligible else None,
+        "excluded": excluded,
+        "reasons": reasons,
+        "scientific_pass_allowed": bool(eligible) and execution_verified
+        and not reasons,
+        "verdict": "ASSESSED" if (eligible and execution_verified and not reasons)
+        else "INCONCLUSIVE",
+    }

@@ -1321,3 +1321,85 @@ class TestP0DispatchVsExecutionAuth:
         ok, reason = auth.verify(verifier, {"r1": {
             "runner_version": "v1", "build_sha256": "good-build"}})
         assert not ok and reason == "EXECUTION_AUTHENTICATION_BUILD_MISMATCH"
+
+
+class TestP0ScientificEligibilityGate:
+    """N07-N10: SCREENING_ONLY / STRUCTURAL never yield scientific PASS."""
+    def _judgment(self, status, score=1.0, basis="STRUCTURAL_SCREENING",
+                  verified=False, metric="evidence_judgment_accuracy",
+                  ext="NOT_AVAILABLE"):
+        return {"metric": metric, "status": status, "score": score,
+                "assessment_basis": basis, "independently_verified": verified,
+                "criteria": {"external_verification": ext}}
+
+    def test_N07_screening_only_high_score_no_pass(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("SCREENING_ONLY", 1.0)], execution_verified=True)
+        assert r["eligible_n"] == 0 and not r["scientific_pass_allowed"]
+        assert r["verdict"] == "INCONCLUSIVE"
+        assert r["excluded"][0]["reason"] == "screening_only_never_eligible"
+
+    def test_N08_structural_screening_high_score_no_pass(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("STRUCTURAL_SCREENING", 1.0)],
+            execution_verified=True)
+        assert not r["scientific_pass_allowed"] and r["eligible_n"] == 0
+
+    def test_N09_assessed_without_independent_basis_no_pass(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("ASSESSED", 1.0, basis="STRUCTURAL_SCREENING")],
+            execution_verified=True)
+        assert not r["scientific_pass_allowed"]
+        assert r["excluded"][0]["reason"] == "assessed_without_independent_basis"
+
+    def test_N10_blind_review_metric_without_panel_no_pass(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("ASSESSED", 1.0,
+                            basis="INDEPENDENT_RESOLVER", verified=True,
+                            metric="novelty", ext="VERIFIED")],
+            execution_verified=True, blind_review_completed=False)
+        assert not r["scientific_pass_allowed"]
+        assert r["excluded"][0]["reason"] == "blind_review_required"
+
+    def test_no_verified_execution_blocks_pass(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("ASSESSED", 1.0,
+                            basis="INDEPENDENT_RESOLVER", verified=True,
+                            ext="VERIFIED")], execution_verified=False)
+        assert not r["scientific_pass_allowed"]
+        assert "no_verified_execution" in r["reasons"]
+
+    def test_mixed_screening_does_not_dilute_or_inflate(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        ok = self._judgment("ASSESSED", 1.0, basis="INDEPENDENT_RESOLVER",
+                            verified=True, ext="VERIFIED")
+        screening = self._judgment("SCREENING_ONLY", 0.0)
+        r = scientific_eligibility([ok, screening], execution_verified=True)
+        assert r["eligible_scores"] == [1.0]  # screening neither raises nor lowers
+        assert r["eligible_n"] == 1 and r["excluded_n"] == 1
+
+    def test_all_screening_is_inconclusive(self):
+        from research_runtime.rsi.scientific_quality import scientific_eligibility
+        r = scientific_eligibility(
+            [self._judgment("SCREENING_ONLY", 1.0) for _ in range(5)],
+            execution_verified=True)
+        assert r["verdict"] == "INCONCLUSIVE" and r["eligible_n"] == 0
+
+    def test_campaign_scientific_capability_stays_inconclusive(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "elig-key-0123456789")
+        from research_runtime.rsi import CampaignConfig
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=CampaignConfig(
+                generations=3, terminal_generation=2, seeds=(1, 2, 3),
+                min_seeds=3, min_tasks=3),
+            baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=[{"id": "h1", "metric": "x", "threshold": 0.5}],
+            evaluator=lambda t, h, s: 0.1)
+        assert r.verdicts["SCIENTIFIC_CAPABILITY"] == "INCONCLUSIVE"
+        assert r.statistical_report["scientific_eligibility"]["eligible_n"] == 0
