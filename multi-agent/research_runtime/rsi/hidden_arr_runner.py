@@ -187,6 +187,59 @@ def issue_execution_receipt(
         run_id=run_id, bundle_sha256=bundle.sha256, nonce=nonce).sign(signer)
 
 
+@dataclass(frozen=True)
+class ExecutionAuthentication:
+    """P0-2: independent proof of WHICH runner really executed.
+
+    Distinct from ResearchExecutionReceipt: a receipt is campaign-signed and
+    only proves dispatch binding. This authentication must be signed by an
+    INDEPENDENT verifier and checked against a trusted runner registry.
+    """
+    runner_id: str
+    runner_version: str
+    build_sha256: str
+    runner_sha256: str
+    engine_id: str
+    task_id: str
+    seed: int
+    harness_sha256: str
+    bundle_sha256: str
+    execution_nonce: str
+    identity_signature: str = ""
+
+    def payload(self) -> dict[str, Any]:
+        return {"runner_id": self.runner_id,
+                "runner_version": self.runner_version,
+                "build_sha256": self.build_sha256,
+                "runner_sha256": self.runner_sha256,
+                "engine_id": self.engine_id, "task_id": self.task_id,
+                "seed": self.seed, "harness_sha256": self.harness_sha256,
+                "bundle_sha256": self.bundle_sha256,
+                "execution_nonce": self.execution_nonce}
+
+    def sign(self, signer: Any) -> "ExecutionAuthentication":
+        object.__setattr__(self, "identity_signature", signer.sign(self.payload()))
+        return self
+
+    def verify(self, signer: Any, registry: Any) -> tuple[bool, str]:
+        """Verify signature AND that version/build match the TRUSTED registry.
+
+        Returns (ok, reason). No signer / no registry / unknown runner => fail.
+        """
+        if signer is None or registry is None:
+            return False, "EXECUTION_AUTHENTICATION_BLOCKED"
+        if not self.identity_signature or \
+                not signer.verify(self.payload(), self.identity_signature):
+            return False, "EXECUTION_AUTHENTICATION_INVALID_SIGNATURE"
+        entry = registry.get(self.runner_id)
+        if entry is None:
+            return False, "EXECUTION_AUTHENTICATION_UNKNOWN_RUNNER"
+        if str(entry.get("runner_version", "")) != self.runner_version or \
+                str(entry.get("build_sha256", "")) != self.build_sha256:
+            return False, "EXECUTION_AUTHENTICATION_BUILD_MISMATCH"
+        return True, "EXECUTION_AUTHENTICATED"
+
+
 HiddenARRRunner = Callable[[str, dict[str, Any], int], ResearchArtifactBundle]
 # signature: (task_prompt, harness, seed) -> bundle; answer/rubric NOT passed
 

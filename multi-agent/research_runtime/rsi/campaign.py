@@ -278,6 +278,17 @@ def run_recursive_harness_rsi_campaign(
     # outside the generation loop so the final verdict can see it.
     from ..memory.receipt_signer import signer_from_env_or_none
     env_signer = signer_from_env_or_none("ARR_HIDDEN_HMAC_KEY")
+    # P0-2: independent runner authentication material. If absent, every
+    # formal score is marked EXECUTION_AUTHENTICATION_BLOCKED -- never forged.
+    import os as _os
+    trusted_runner_registry: dict[str, dict[str, str]] = {}
+    runner_auth_signer = signer_from_env_or_none("ARR_RUNNER_AUTH_HMAC_KEY")
+    _reg_raw = _os.environ.get("ARR_TRUSTED_RUNNER_REGISTRY", "")
+    if _reg_raw:
+        try:
+            trusted_runner_registry = json.loads(_reg_raw)
+        except (ValueError, TypeError):
+            trusted_runner_registry = {}
     # P0-C: hidden cases go into a process-isolated scorer; no evaluator,
     # improver or Director gets a case reference.
     # §3.6: hidden tasks and their thresholds must be FROZEN before the
@@ -583,24 +594,60 @@ def run_recursive_harness_rsi_campaign(
                                 "arm": arm, "seed": seed,
                                 "harness_sha": final_harness_sha,
                                 "bundle_sha": bundle.sha256})
+                            runner_id = _sha(
+                                getattr(hidden_arr_runner, "__module__", "runner")
+                                + getattr(hidden_arr_runner, "__qualname__", "")
+                            )[:16]
+                            # P0-2: runner_version comes from the TRUSTED
+                            # registry, never from the runner/receipt self-report.
+                            trusted_entry = trusted_runner_registry.get(
+                                runner_id, {})
                             receipt = issue_execution_receipt(
                                 task=task, campaign_id=campaign_id, arm=arm,
                                 generation=gen, seed=seed,
                                 harness_sha256=final_harness_sha,
-                                runner_version=_sha(
-                                    getattr(hidden_arr_runner, "__module__", "runner")
-                                    + getattr(hidden_arr_runner, "__qualname__", ""))[:16],
+                                runner_version=str(
+                                    trusted_entry.get("runner_version", "")),
                                 run_id=run_id, bundle=bundle, signer=env_signer,
                                 nonce=f"{seed}:{task.task_id}:{run_id}")
+                            execution_auth = None
+                            if runner_auth_signer is not None and trusted_entry:
+                                from .hidden_arr_runner import ExecutionAuthentication
+                                runner_sha = _sha({
+                                    "module": getattr(
+                                        hidden_arr_runner, "__module__", ""),
+                                    "qualname": getattr(
+                                        hidden_arr_runner, "__qualname__", "")})
+                                execution_auth = ExecutionAuthentication(
+                                    runner_id=runner_id,
+                                    runner_version=str(
+                                        trusted_entry.get("runner_version", "")),
+                                    build_sha256=str(
+                                        trusted_entry.get("build_sha256", "")),
+                                    runner_sha256=runner_sha,
+                                    engine_id=str(
+                                        trusted_entry.get("engine_id", "")),
+                                    task_id=task.task_id, seed=seed,
+                                    harness_sha256=final_harness_sha,
+                                    bundle_sha256=bundle.sha256,
+                                    execution_nonce=f"{seed}:{task.task_id}:{run_id}")
+                                execution_auth = execution_auth.sign(
+                                    runner_auth_signer)
                             scored = hidden.score_bundle(
                                 generation=gen, arm=arm, seed=seed, bundle=bundle,
                                 receipt=receipt, task=task,
                                 harness_sha256=final_harness_sha,
-                                campaign_id=campaign_id)
+                                campaign_id=campaign_id,
+                                execution_auth=execution_auth,
+                                runner_registry=trusted_runner_registry,
+                                identity_verifier=runner_auth_signer)
                             # P0-2: carry the FULL scoring credential, never drop it.
                             scored = dict(scored)
                             scored["execution_receipt"] = receipt.payload()
                             scored["execution_receipt_signature"] = receipt.signature
+                            scored["execution_authentication"] = scored.get(
+                                "execution_authentication",
+                                "EXECUTION_AUTHENTICATION_BLOCKED")
                             bundles.append(scored)
                         for scored in bundles:
                             tid = str(scored.get("task_id", ""))

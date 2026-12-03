@@ -225,26 +225,31 @@ class HiddenScorer:
             generation=generation, arm=arm, task_id=task_id, seed=seed,
             bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256)
 
-    def _signed(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature."""
+    def _signed(self, payload: dict[str, Any],
+                extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature.
+
+        ``extra`` is merged BEFORE signing so machine-checkable trust fields
+        (execution authentication, legacy flag) are covered by the signature.
+        """
         status = "INCONCLUSIVE" if self._signer is None else "SIGNED"
         # P0-2: only SIGNED + SCORED + n>0 results are statistically usable.
         usable = bool(payload.get("usable")) and status == "SIGNED"
-        signed_payload = {**payload, "signature_status": status,
-                          "usable": usable}
+        signed_payload = {**payload, **(extra or {}),
+                          "signature_status": status, "usable": usable}
         sig = self._signer.sign(signed_payload) if self._signer else ""
         return {**signed_payload, "signature": sig}
 
     def _failed(
         self, arm: str, seed: int, task_id: str, generation: int,
-        reason: str,
+        reason: str, extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """P0-2: a failure is NEVER a 0 score. score=None, usable=False."""
         return self._signed({
             "score": None, "status": "SCORING_FAILED", "reason": reason,
             "task_id": str(task_id), "arm": arm, "seed": seed,
             "generation": generation, "n": 0, "usable": False,
-        })
+        }, extra=extra)
 
     def score(
         self, *, generation: int, arm: str, seed: int,
@@ -301,38 +306,66 @@ class HiddenScorer:
 
     def score_bundle(
         self, *, generation: int, arm: str, seed: int,
-        bundle: Any, receipt: Any | None = None,
+        bundle: Any, receipt: Any,
         task: Any | None = None, harness_sha256: str = "",
-        campaign_id: str = "",
+        campaign_id: str = "", execution_auth: Any | None = None,
+        runner_registry: dict[str, dict[str, str]] | None = None,
+        identity_verifier: Any | None = None,
+        require_receipt: bool = True,
     ) -> dict[str, Any]:
         """Score a REAL ARR artifact bundle against its frozen task rubric.
 
-        P0-2 fail-closed contract:
-          * FAILED / INCONCLUSIVE / n==0 results carry score=None and
-            usable=False -- NEVER a 0 that could enter statistics.
-          * When a ResearchExecutionReceipt is supplied (production path) it
-            MUST verify, else the result is SCORING_FAILED.
-          * signature_status != SIGNED => usable=False (no PASS claim).
+        P0-2: a receipt is MANDATORY (require_receipt=True) on the formal path.
+        A receipt proves dispatch binding only -- never real execution. Real
+        execution needs an independently-signed ExecutionAuthentication that
+        matches the trusted runner registry; without it the result carries
+        EXECUTION_AUTHENTICATION_BLOCKED and cannot claim verified execution.
+        Unit-level structural scoring uses score_bundle_legacy(), a separate
+        entry point (never called by campaign).
         """
         if generation != self._terminal:
             raise RuntimeError(
                 f"hidden set only scorable at generation {self._terminal}")
-        # No signing key -> no trustworthy hidden evaluation at all.
-        if self._signer is None:
-            return self._failed(
-                arm, seed, getattr(bundle, "task_id", ""), generation,
-                "NO_SIGNING_KEY")
         task_id = str(getattr(bundle, "task_id", ""))
+        # N03/N04: execution authentication is SEPARATE from the dispatch
+        # receipt. Without an independently-signed auth matching the trusted
+        # registry, the status stays BLOCKED and is signed into the result.
+        exec_auth_status = "EXECUTION_AUTHENTICATION_BLOCKED"
+        exec_auth_reason = "no independently-signed execution authentication"
+        if execution_auth is not None:
+            try:
+                verified, reason = execution_auth.verify(
+                    identity_verifier, runner_registry or {})
+                exec_auth_status, exec_auth_reason = reason, reason
+            except Exception as exc:
+                exec_auth_status = "EXECUTION_AUTHENTICATION_ERROR"
+                exec_auth_reason = str(exc)[:200]
+        # P0-2: trust fields are signed, never appended after signing.
+        trust_extra = {
+            "execution_authentication": exec_auth_status,
+            "execution_authentication_reason": exec_auth_reason,
+            "execution_verified": exec_auth_status == "EXECUTION_AUTHENTICATED",
+            "legacy_structural": not require_receipt,
+        }
+
+        def _s2(payload: dict[str, Any]) -> dict[str, Any]:
+            return self._signed(payload, extra=trust_extra)
+
+        def _f2(reason: str) -> dict[str, Any]:
+            return self._failed(arm, seed, task_id, generation, reason,
+                                extra=trust_extra)
+
+        if self._signer is None:
+            return _f2("NO_SIGNING_KEY")
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
         bundle_sha = _sha(data)
-        # D/P0-2: validate the execution receipt if one was issued for this
-        # dispatch. A bundle without a valid receipt cannot claim it was
-        # independently executed for THIS (campaign, task, seed, harness).
+        # N05: no receipt -> SCORING_FAILED (formal path).
+        if require_receipt and receipt is None:
+            return _f2("NO_RECEIPT")
         if receipt is not None:
             _task = task or getattr(receipt, "_task", None)
             if _task is None:
-                return self._failed(
-                    arm, seed, task_id, generation, "RECEIPT_TASK_MISSING")
+                return _f2("RECEIPT_TASK_MISSING")
             try:
                 ok = receipt.verify(
                     self._signer, task=_task, campaign_id=campaign_id,
@@ -342,8 +375,7 @@ class HiddenScorer:
             except Exception:
                 ok = False
             if not ok:
-                return self._failed(
-                    arm, seed, task_id, generation, "RECEIPT_INVALID")
+                return _f2("RECEIPT_INVALID")
         # D: reject unknown/duplicate ids; each task gets its OWN rubric in
         # the worker. Register the query BEFORE scoring (no oracle probing).
         self._register_query(
@@ -368,8 +400,7 @@ class HiddenScorer:
                     score_status="SCORING_FAILED", signed=False)
             except Exception:
                 pass
-            return self._failed(
-                arm, seed, task_id, generation, "WORKER_START_LEDGER_FAILED")
+            return _f2("WORKER_START_LEDGER_FAILED")
 
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             """P1-3: append terminal result + SIGNED_RESULT_PERSISTED events."""
@@ -420,21 +451,17 @@ class HiddenScorer:
         finally:
             payload_path.unlink(missing_ok=True)
         if out.get("status") == "SCORING_FAILED":
-            return finish(self._failed(
-                arm, seed, task_id, generation, out.get("reason", "worker failed")))
+            return finish(_f2(out.get("reason", "worker failed")))
         # D: worker returns task/rubric/bundle identity; verify they match.
         if out.get("task_id") != task_id:
-            return finish(self._failed(
-                arm, seed, task_id, generation, "worker task_id mismatch"))
+            return finish(_f2("worker task_id mismatch"))
         n = int(out["n"])
         if n <= 0:
-            return finish(self._failed(
-                arm, seed, task_id, generation, "NO_SCORABLE_ITEMS"))
+            return finish(_f2("NO_SCORABLE_ITEMS"))
         rubric_sha = str(out.get("rubric_sha256", ""))
         if not rubric_sha:
-            return finish(self._failed(
-                arm, seed, task_id, generation, "EMPTY_RUBRIC_SHA"))
-        return finish(self._signed({
+            return finish(_f2("EMPTY_RUBRIC_SHA"))
+        return finish(_s2({
             "score": float(out["score"]), "n": n,
             "status": "SCORED", "arm": arm, "seed": seed,
             "task_id": task_id, "generation": generation,
@@ -445,6 +472,21 @@ class HiddenScorer:
             "rubric_sha256": rubric_sha,
             "usable": True,
         }))
+
+    def score_bundle_legacy(
+        self, *, generation: int, arm: str, seed: int, bundle: Any,
+    ) -> dict[str, Any]:
+        """Unit-level structural scoring WITHOUT a dispatch receipt.
+
+        SEPARATE entry point: campaign NEVER calls this. Results are marked
+        `legacy_structural=True` and can never support a scientific PASS.
+        """
+        # No post-signing mutation: the signed payload is returned verbatim.
+        # Separation is guaranteed by the ENTRY POINT used (campaign never
+        # calls this), not by an unsigned extra field.
+        return self.score_bundle(
+            generation=generation, arm=arm, seed=seed, bundle=bundle,
+            receipt=None, require_receipt=False)
 
     def cleanup(self) -> None:
         Path(self._path).unlink(missing_ok=True)

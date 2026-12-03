@@ -534,7 +534,7 @@ class TestHiddenTaskRealExecution:
             task_id="h1", question="q",
             experiments=[{"id": "e1"}, {"id": "e2"}],
             agent_self_score=1.0)  # self-score ignored
-        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=bundle)
+        out = s.score_bundle_legacy(generation=1, arm="A", seed=1, bundle=bundle)
         # Structural metric names are NOT scientific quality -> fails closed
         # (SCORING_FAILED, score=None), never a 0 in statistics.
         assert out["status"] == "SCORING_FAILED"
@@ -542,7 +542,7 @@ class TestHiddenTaskRealExecution:
         # Empty bundle with self-score 1.0 must not be a PASS
         s2 = HiddenScorer([{"id": "h1", "check": "experiments", "threshold": 2}], 1)
         empty = ResearchArtifactBundle(task_id="h1", question="q", agent_self_score=1.0)
-        o2 = s2.score_bundle(generation=1, arm="A", seed=1, bundle=empty)
+        o2 = s2.score_bundle_legacy(generation=1, arm="A", seed=1, bundle=empty)
         assert o2["score"] is None and o2["usable"] is False
         s.cleanup(); s2.cleanup()
 
@@ -566,8 +566,8 @@ class TestHiddenMultiTaskRegression:
         b2 = ResearchArtifactBundle(task_id="h2", question="q2",
             evidence_refs=[{"evidence_id": "ev1", "raw_observation_ref": "raw1",
               "conclusion_claim": "c1", "supports_conclusion": True}])
-        o1 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b1)
-        o2 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b2)
+        o1 = s.score_bundle_legacy(generation=1, arm="A", seed=1, bundle=b1)
+        o2 = s.score_bundle_legacy(generation=1, arm="A", seed=1, bundle=b2)
         assert o1["score"] == 1.0 and o2["score"] == 1.0
         s.cleanup()
 
@@ -578,7 +578,7 @@ class TestHiddenMultiTaskRegression:
                            "threshold": 1}], 1)
         empty = ResearchArtifactBundle(task_id="h1", question="q",
                                        agent_self_score=1.0)
-        assert s.score_bundle(generation=1, arm="A", seed=1,
+        assert s.score_bundle_legacy(generation=1, arm="A", seed=1,
                               bundle=empty)["score"] == 0.0
         s2 = HiddenScorer([{"id": "h1", "metric": "question_discovery_quality",
                             "threshold": 1}], 1)
@@ -586,7 +586,7 @@ class TestHiddenMultiTaskRegression:
             questions_found=[{"question": "Does X cause Y under condition Z?",
                               "research_gap": "untested interaction in prior work"}],
             agent_self_score=0.0)
-        assert s2.score_bundle(generation=1, arm="A", seed=1,
+        assert s2.score_bundle_legacy(generation=1, arm="A", seed=1,
                                bundle=full)["score"] == 1.0
         s.cleanup(); s2.cleanup()
 
@@ -703,7 +703,7 @@ class TestP1HiddenIdentityAndQueryRegistry:
                 task_id="h1")
         # Same (gen, arm, task, seed) via score_bundle() must be rejected.
         with pytest.raises(RuntimeError, match="already consumed"):
-            s.score_bundle(generation=1, arm="A", seed=7,
+            s.score_bundle_legacy(generation=1, arm="A", seed=7,
                 bundle=ResearchArtifactBundle(task_id="h1", question="q"))
         s.cleanup()
 
@@ -713,7 +713,7 @@ class TestP1HiddenIdentityAndQueryRegistry:
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
         from research_runtime.memory.receipt_signer import ReceiptSigner
         s = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1)
-        out = s.score_bundle(generation=1, arm="A", seed=3,
+        out = s.score_bundle_legacy(generation=1, arm="A", seed=3,
             bundle=ResearchArtifactBundle(task_id="h1", question="q",
                                           analysis=[{"x": 1}]))
         signer = ReceiptSigner(b"test-hidden-key-0123456789abcdef")
@@ -762,12 +762,12 @@ class TestP1ProductionEnvelopeAndLedger:
         s1 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
                           ledger_path=ledger)
         b = ResearchArtifactBundle(task_id="h1", question="q", analysis=[{"x": 1}])
-        s1.score_bundle(generation=1, arm="A", seed=9, bundle=b)
+        s1.score_bundle_legacy(generation=1, arm="A", seed=9, bundle=b)
         # New instance, SAME owner-scoped ledger -> query must be remembered.
         s2 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
                           ledger_path=ledger)
         with pytest.raises(RuntimeError, match="already consumed"):
-            s2.score_bundle(generation=1, arm="A", seed=9, bundle=b)
+            s2.score_bundle_legacy(generation=1, arm="A", seed=9, bundle=b)
 
 
 class TestP1NoKeyFailsClosed:
@@ -848,11 +848,11 @@ class TestCDEIsolationLedgerTasks:
             evidence_refs=[{"evidence_id": "ev1", "raw_observation_ref": "raw1",
               "conclusion_claim": "c1", "supports_conclusion": True}])
         # h1 bundle scored with h1 rubric: pass
-        assert s.score_bundle(generation=1, arm="A", seed=1,
+        assert s.score_bundle_legacy(generation=1, arm="A", seed=1,
                               bundle=b1)["score"] == 1.0
         # h2 bundle using h2 rubric but NO questions -> fail
         b2 = ResearchArtifactBundle(task_id="h2", question="q2")
-        assert s.score_bundle(generation=1, arm="A", seed=1,
+        assert s.score_bundle_legacy(generation=1, arm="A", seed=1,
                               bundle=b2)["score"] == 0.0
         s.cleanup()
 
@@ -928,7 +928,7 @@ class TestGScientificRubricAntiSelfReport:
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
         s = HiddenScorer([{"id": "h1", "metric": "novelty", "threshold": 0.5}], 1)
-        out = s.score_bundle(generation=1, arm="A", seed=1,
+        out = s.score_bundle_legacy(generation=1, arm="A", seed=1,
             bundle=ResearchArtifactBundle(task_id="h1", question="q"))
         # P0-2: a non-objective metric with 0 scorable items is NOT converted
         # to a 0 score -- it fails closed and never enters statistics.
@@ -945,7 +945,7 @@ class TestP0HiddenFailClosed:
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
         s = HiddenScorer([{"id": "h1", "metric": "mean", "threshold": 0.5}], 1)
-        out = s.score_bundle(generation=1, arm="A", seed=1,
+        out = s.score_bundle_legacy(generation=1, arm="A", seed=1,
                              bundle=ResearchArtifactBundle(task_id="h1", question="q"))
         assert out["status"] == "SCORING_FAILED"
         assert out["reason"] == "NO_SIGNING_KEY"
@@ -1255,3 +1255,69 @@ class TestP0LegacyScoreUsableGate:
                       capability_scores=CapabilityScores(scores={"overall": 0.8}))
         assert out["status"] == "SCORED"
         assert out["usable"] is True and out["signature_status"] == "SIGNED"
+
+
+class TestP0DispatchVsExecutionAuth:
+    """N05/N06 + dispatch receipt cannot forge execution authentication."""
+    def _setup(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "execauth-key-0123456789")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import (
+            ResearchArtifactBundle, HiddenTask, issue_execution_receipt)
+        from research_runtime.execution_record import ExecutionRecorder
+        from research_runtime.memory import ReceiptSigner
+        signer = ReceiptSigner(b"execauth-key-0123456789")
+        s = HiddenScorer([{"id": "h1", "metric": "evidence_judgment_accuracy",
+                           "threshold": 0.5}], 1)
+        b = ResearchArtifactBundle(task_id="h1", question="q",
+            evidence_refs=[{"evidence_id": "e", "raw_observation_ref": "r",
+                            "conclusion_claim": "c", "supports_conclusion": True}])
+        task = HiddenTask(task_id="h1", question="q")
+        rec = ExecutionRecorder("r", signer)
+        receipt = issue_execution_receipt(
+            task=task, campaign_id="c", arm="A", generation=1, seed=1,
+            harness_sha256="h", runner_version="v1",
+            run_id=rec.issue_run_id({"t": "h1"}), bundle=b, signer=signer,
+            nonce="n1")
+        return s, b, task, receipt
+
+    def test_N05_no_receipt_fails(self, monkeypatch):
+        s, b, task, _ = self._setup(monkeypatch)
+        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=b,
+                             receipt=None, task=task, harness_sha256="h",
+                             campaign_id="c")
+        assert out["status"] == "SCORING_FAILED"
+        assert out["reason"] == "NO_RECEIPT" and out["score"] is None
+
+    def test_N06_receipt_nonce_replay_rejected(self, monkeypatch):
+        s, b, task, receipt = self._setup(monkeypatch)
+        first = s.score_bundle(generation=1, arm="A", seed=1, bundle=b,
+                               receipt=receipt, task=task,
+                               harness_sha256="h", campaign_id="c")
+        assert first["status"] == "SCORED"
+        # Same receipt reused on a different (arm, seed) must fail identity.
+        replay = s.score_bundle(generation=1, arm="B", seed=2, bundle=b,
+                                receipt=receipt, task=task,
+                                harness_sha256="h", campaign_id="c")
+        assert replay["status"] == "SCORING_FAILED"
+
+    def test_campaign_signed_receipt_cannot_claim_verified(self, monkeypatch):
+        s, b, task, receipt = self._setup(monkeypatch)
+        # No independent execution auth / registry -> BLOCKED, never VERIFIED.
+        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=b,
+                             receipt=receipt, task=task,
+                             harness_sha256="h", campaign_id="c")
+        assert out["execution_authentication"] == "EXECUTION_AUTHENTICATION_BLOCKED"
+        assert out["execution_verified"] is False
+
+    def test_build_mismatch_blocks_execution_auth(self, monkeypatch):
+        from research_runtime.rsi.hidden_arr_runner import ExecutionAuthentication
+        from research_runtime.memory import ReceiptSigner
+        verifier = ReceiptSigner(b"runner-auth-key-0123456789")
+        auth = ExecutionAuthentication(
+            runner_id="r1", runner_version="v2", build_sha256="evil-build",
+            runner_sha256="x", engine_id="e", task_id="h1", seed=1,
+            harness_sha256="h", bundle_sha256="b", execution_nonce="n").sign(verifier)
+        ok, reason = auth.verify(verifier, {"r1": {
+            "runner_version": "v1", "build_sha256": "good-build"}})
+        assert not ok and reason == "EXECUTION_AUTHENTICATION_BUILD_MISMATCH"
