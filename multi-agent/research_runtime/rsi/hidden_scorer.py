@@ -75,9 +75,14 @@ for c in mine:
     threshold = c.get("threshold")
     j = quality_judgment(key, data)
     v = j.get("score")
-    scores.append(0.0 if v is None or threshold is None
-                  else (1.0 if float(v) >= float(threshold) else 0.0))
-    judgments.append({"metric": key, **j})
+    # G: unknown/non-objective metrics are INCONCLUSIVE and EXCLUDED from the
+    # assessed denominator -- never converted to 0 and averaged as assessed.
+    if v is None or threshold is None:
+        judgments.append({"metric": key, **j,
+                          "counted_in_score": False})
+        continue
+    scores.append(1.0 if float(v) >= float(threshold) else 0.0)
+    judgments.append({"metric": key, **j, "counted_in_score": True})
 mean = sum(scores) / len(scores) if scores else 0.0
 all_inc = all(j.get("status") == "INCONCLUSIVE" for j in judgments)
 out = {

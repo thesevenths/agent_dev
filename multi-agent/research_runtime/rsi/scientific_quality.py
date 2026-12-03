@@ -62,8 +62,23 @@ def question_quality(questions: list[dict[str, Any]]) -> dict[str, Any]:
         seen.add(key)
         good += int(ok)
     n = max(1, len(questions))
-    criteria = {"substantive_question": True, "research_gap": True,
-                "testable_intent": True, "non_duplicate": True}
+    # criteria must reflect ACTUAL item-level checks, not unconditional True
+    criteria = {
+        "substantive_question": any(_substantive(
+            q.get("question") or q.get("text"), 5)
+            for q in questions if isinstance(q, dict)),
+        "research_gap": any(_substantive(
+            q.get("research_gap") or q.get("gap"), 3)
+            for q in questions if isinstance(q, dict)),
+        "testable_intent": any(
+            "?" in str(q.get("question", "")) or re.search(
+                r"\b(effect|impact|cause|whether|why|how)\b",
+                str(q.get("question", "")), re.I)
+            for q in questions if isinstance(q, dict)),
+        "non_duplicate": len({re.sub(r"\W+", " ",
+            str(q.get("question", "")).lower()).strip()
+            for q in questions if isinstance(q, dict)}) == len(questions),
+    }
     return {"score": min(1.0, good / n), "n": len(questions),
             "n_quality": good, "criteria": criteria, "status": "ASSESSED"}
 
@@ -106,19 +121,33 @@ def theory_discrimination(theories: list[dict[str, Any]],
                           experiment: dict[str, Any] | None) -> dict[str, Any]:
     """Check: >=2 competing theories with DIFFERENT predictions AND an
     experiment whose design can distinguish them."""
+    base_criteria = {"different_predictions": False,
+                     "discriminating_experiment_result": False,
+                     "self_report_ignored": True,
+                     "predictions_matched_by_observation": 0}
     if not theories or len(theories) < 2:
-        return {"score": 0.0, "status": "INSUFFICIENT_THEORIES"}
+        return {"score": 0.0, "status": "INSUFFICIENT_THEORIES",
+                "criteria": base_criteria}
     preds = [_text(t.get("predicted_observation") or t.get("prediction"))
              for t in theories if isinstance(t, dict)]
     if not all(_substantive(p, 3) for p in preds) or len(set(preds)) < 2:
-        return {"score": 0.0, "status": "SAME_PREDICTIONS"}
+        return {"score": 0.0, "status": "SAME_PREDICTIONS",
+                "criteria": base_criteria}
     exp = experiment or {}
     design = _text(exp.get("design") or exp.get("description"))
-    distinct = bool(exp.get("distinguishes_theories")) and _substantive(design, 4)
-    return {"score": 1.0 if distinct else 0.0,
-            "status": "ASSESSED" if distinct else "UNDISCRIMINATING_EXPERIMENT",
-            "criteria": {"different_predictions": True,
-                         "discriminating_experiment": distinct}}
+    # G: a self-reported `distinguishes_theories` boolean is NOT a credential.
+    # Require ACTUAL discriminating results tied to the competing predictions.
+    results = exp.get("results") or exp.get("observations") or []
+    observed = [str(r.get("observed")) for r in results
+                if isinstance(r, dict) and r.get("observed")]
+    matches = sum(1 for p in preds if p in observed)
+    has_evidence = bool(results) and matches >= 2 and _substantive(design, 4)
+    return {"score": 1.0 if has_evidence else 0.0,
+            "status": "ASSESSED" if has_evidence else "UNDISCRIMINATING_EXPERIMENT",
+            "criteria": {"different_predictions": len(set(preds)) >= 2,
+                         "discriminating_experiment_result": has_evidence,
+                         "self_report_ignored": True,
+                         "predictions_matched_by_observation": matches}}
 
 
 def experiment_design_quality(experiments: list[dict[str, Any]]) -> dict[str, Any]:
@@ -152,8 +181,12 @@ def experiment_design_quality(experiments: list[dict[str, Any]]) -> dict[str, An
 
 
 def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
-    """Score by consistency between the cited evidence and the conclusion.
-    Contradiction lowers the score; quantity alone never raises it."""
+    """G: judge evidence against ACTUAL evidence ids + raw observations.
+
+    A self-reported `supports_conclusion=True` is NOT a verified judgment.
+    Each item must cite a real evidence id, a raw observation reference and a
+    checkable conclusion relationship. Contradiction lowers the score.
+    """
     if not evidence:
         return {"score": 0.0, "status": "NO_EVIDENCE"}
     consistent = contradictory = 0
@@ -161,18 +194,23 @@ def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(e, dict):
             contradictory += 1
             continue
+        eid = _text(e.get("evidence_id") or e.get("evidence_ref"))
+        raw_ref = _text(e.get("raw_observation_ref") or e.get("raw_data_hash"))
+        claim_ref = _text(e.get("conclusion_claim") or e.get("claim"))
         supports = e.get("supports_conclusion")
-        if supports is True:
+        # Self-report alone cannot certify; require the real chain anchors.
+        if eid and raw_ref and claim_ref and supports is True:
             consistent += 1
-        elif supports is False:
-            contradictory += 1
         else:
-            # No explicit verdict -> cannot be objectively scored as support.
             contradictory += 1
     n = max(1, len(evidence))
     raw = (consistent - contradictory) / n
     return {"score": max(0.0, min(1.0, raw)), "consistent": consistent,
-            "contradictory": contradictory, "status": "ASSESSED"}
+            "contradictory": contradictory, "status": "ASSESSED",
+            "criteria": {"evidence_id_present": consistent > 0,
+                         "raw_observation_bound": consistent > 0,
+                         "conclusion_bound": consistent > 0,
+                         "self_report_ignored": True}}
 
 
 def blind_review_metric(name: str) -> dict[str, Any]:

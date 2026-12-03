@@ -541,9 +541,11 @@ class TestHiddenMultiTaskRegression:
             {"id": "h2", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
         ], 1)
         b1 = ResearchArtifactBundle(task_id="h1", question="q1",
-            evidence_refs=[{"supports_conclusion": True}])
+            evidence_refs=[{"evidence_id": "ev1", "raw_observation_ref": "raw1",
+              "conclusion_claim": "c1", "supports_conclusion": True}])
         b2 = ResearchArtifactBundle(task_id="h2", question="q2",
-            evidence_refs=[{"supports_conclusion": True}])
+            evidence_refs=[{"evidence_id": "ev1", "raw_observation_ref": "raw1",
+              "conclusion_claim": "c1", "supports_conclusion": True}])
         o1 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b1)
         o2 = s.score_bundle(generation=1, arm="A", seed=1, bundle=b2)
         assert o1["score"] == 1.0 and o2["score"] == 1.0
@@ -617,8 +619,10 @@ class TestP0ScientificQualityAntiGaming:
             {"predicted_observation": "loss increases with more data"},
         ]
         good = {"distinguishes_theories": True,
-                "design": "compare loss curves across matched data budgets"}
-        bad = {"distinguishes_theories": False, "design": "measure something"}
+                "design": "compare loss curves across matched data budgets",
+                "results": [{"observed": "loss decreases with more data"},
+                            {"observed": "loss increases with more data"}]}
+        bad = {"distinguishes_theories": True, "design": "measure something"}
         assert theory_discrimination(theories, good)["score"] == 1.0
         assert theory_discrimination(theories, bad)["score"] == 0.0
         same = [{"predicted_observation": "loss decreases"},
@@ -627,8 +631,10 @@ class TestP0ScientificQualityAntiGaming:
 
     def test_contradictory_evidence_lower_score(self):
         from research_runtime.rsi.scientific_quality import evidence_judgment
-        consistent = [{"supports_conclusion": True} for _ in range(3)]
-        mixed = [{"supports_conclusion": True},
+        consistent = [{"evidence_id": "ev1", "raw_observation_ref": "raw1",
+              "conclusion_claim": "c1", "supports_conclusion": True} for _ in range(3)]
+        mixed = [{"evidence_id": "ev1", "raw_observation_ref": "raw1",
+              "conclusion_claim": "c1", "supports_conclusion": True},
                  {"supports_conclusion": False},
                  {"supports_conclusion": False}]
         assert evidence_judgment(consistent)["score"] == 1.0
@@ -812,7 +818,8 @@ class TestCDEIsolationLedgerTasks:
         ]
         s = HiddenScorer(cases, 1)
         b1 = ResearchArtifactBundle(task_id="h1", question="q1",
-            evidence_refs=[{"supports_conclusion": True}])
+            evidence_refs=[{"evidence_id": "ev1", "raw_observation_ref": "raw1",
+              "conclusion_claim": "c1", "supports_conclusion": True}])
         # h1 bundle scored with h1 rubric: pass
         assert s.score_bundle(generation=1, arm="A", seed=1,
                               bundle=b1)["score"] == 1.0
@@ -867,3 +874,31 @@ class TestFMultiTaskStatistics:
                       r.statistical_report["observations"]}
         assert tasks_seen == {"h1", "h2"}
         assert "hidden_terminal" not in tasks_seen
+
+
+class TestGScientificRubricAntiSelfReport:
+    def test_self_report_without_evidence_ids_fails(self):
+        from research_runtime.rsi.scientific_quality import evidence_judgment
+        r = evidence_judgment([{"supports_conclusion": True} for _ in range(5)])
+        assert r["score"] == 0.0
+        assert r["criteria"]["self_report_ignored"] is True
+
+    def test_self_report_theories_without_results_fails(self):
+        from research_runtime.rsi.scientific_quality import theory_discrimination
+        theories = [{"predicted_observation": "X increases"},
+                    {"predicted_observation": "X decreases"}]
+        r = theory_discrimination(theories, {"distinguishes_theories": True,
+                                             "design": "run a real experiment"})
+        assert r["score"] == 0.0
+        assert r["criteria"]["self_report_ignored"] is True
+
+    def test_unknown_metric_excluded_from_denominator(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "g-metric-key-0123456789")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        s = HiddenScorer([{"id": "h1", "metric": "novelty", "threshold": 0.5}], 1)
+        out = s.score_bundle(generation=1, arm="A", seed=1,
+            bundle=ResearchArtifactBundle(task_id="h1", question="q"))
+        assert out["verdict"] == "INCONCLUSIVE"
+        assert out["scientific_quality"][0]["counted_in_score"] is False
+        s.cleanup()

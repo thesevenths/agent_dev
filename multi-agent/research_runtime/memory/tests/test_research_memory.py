@@ -260,3 +260,41 @@ class TestAReceiptIntegrity:
         reloaded = ResearchMemoryStore(path)
         assert reloaded.verify_integrity()
         assert len(reloaded.all()) == 8
+
+
+class TestHApplicabilitySafeMemory:
+    def _item(self, applicability, state="REPLICATED", counterevidence=()):
+        return KnowledgeItem(
+            item_id="k", entity_kind="ScientificFinding", claim="c",
+            domain="physics", state=state, applicability=applicability,
+            counterevidence=counterevidence, validator_evidence_sha="c" * 64)
+
+    def test_empty_applicability_never_auto_passes(self):
+        from research_runtime.memory.evidence_memory import applicability_verdict
+        v = applicability_verdict(self._item(()), "physics data")
+        assert v["verdict"] == "UNKNOWN"
+
+    def test_single_token_overlap_does_not_authorize(self):
+        from research_runtime.memory.evidence_memory import applicability_verdict
+        v = applicability_verdict(self._item(("data",)), "data science")
+        assert v["verdict"] == "NOT_APPLICABLE"
+
+    def test_out_of_range_rejected(self):
+        from research_runtime.memory.evidence_memory import applicability_verdict
+        v = applicability_verdict(self._item(("out of range", "physics data")),
+                                  "physics data")
+        assert v["verdict"] == "OUT_OF_RANGE"
+
+    def test_two_matched_conditions_required(self):
+        from research_runtime.memory.evidence_memory import applicability_verdict
+        item = self._item(("physics data", "small samples"))
+        assert applicability_verdict(
+            item, "physics data small samples")["verdict"] == "APPLICABLE"
+        assert applicability_verdict(item, "physics data")["verdict"] == "NOT_APPLICABLE"
+
+    def test_replicated_still_needs_target_verification_with_counterevidence(self):
+        from research_runtime.memory.evidence_memory import applicability_verdict
+        item = self._item(("physics data", "small samples"),
+                          counterevidence=("counterexample X",))
+        v = applicability_verdict(item, "physics data small samples")
+        assert v["verdict"] == "NEEDS_TARGET_VERIFICATION"

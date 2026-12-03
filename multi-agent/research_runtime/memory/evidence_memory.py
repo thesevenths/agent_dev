@@ -385,6 +385,50 @@ class EvidenceMemory:
             manifest_resolver=self.validator.manifest_resolver)
 
 
+def applicability_verdict(item: Any, context: str) -> dict[str, Any]:
+    """H: structured applicability gate with an explicit, auditable verdict.
+
+    A single shared token (e.g. "data") never authorizes transfer. Empty
+    applicability is UNKNOWN, never universal. Out-of-range conditions and
+    counterevidence veto the transfer.
+    """
+    conds = [str(c).strip() for c in (item.applicability or ()) if str(c).strip()]
+    if not conds:
+        return {"verdict": "UNKNOWN", "reason": "no applicability conditions",
+                "matched": [], "state": item.state}
+    ctx = _tokens(str(context or ""))
+    reasons: list[str] = []
+    matched: list[str] = []
+    for c in conds:
+        low = c.lower()
+        # Out-of-range markers veto outright.
+        if any(m in low for m in ("outside", "excluded", "not applicable",
+                                  "out-of-range", "out of range")):
+            return {"verdict": "OUT_OF_RANGE", "reason": c,
+                    "matched": matched, "state": item.state}
+        # A condition needs >=2 substantive context tokens to count.
+        toks = [t for t in _tokens(c) if len(t) > 2 and t not in ("and", "the")]
+        overlap = [t for t in toks if t in ctx]
+        if len(overlap) >= 2:
+            matched.append(c)
+    # State-aware: only verified facts can be confirmed in a target domain.
+    if item.state not in ("REPLICATED", "SUPPORTED"):
+        return {"verdict": "NEEDS_TARGET_VERIFICATION",
+                "reason": f"knowledge state {item.state} is not verified",
+                "matched": matched, "state": item.state}
+    if len(matched) < 2:
+        reasons.append(
+            f"only {len(matched)} condition(s) matched; need >=2 and no veto")
+        return {"verdict": "NOT_APPLICABLE", "reason": "; ".join(reasons),
+                "matched": matched, "state": item.state}
+    if item.counterevidence:
+        return {"verdict": "NEEDS_TARGET_VERIFICATION",
+                "reason": "counterevidence present",
+                "matched": matched, "state": item.state}
+    return {"verdict": "APPLICABLE", "reason": "conditions matched",
+            "matched": matched, "state": item.state}
+
+
 def _tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
@@ -399,6 +443,17 @@ class BM25Retriever:
     def __init__(self, store: ResearchMemoryStore, k1: float = 1.5, b: float = 0.75):
         self.store = store
         self.k1, self.b = k1, b
+
+    def retrieve_with_verdict(
+        self, *, query: str, context: str, domain: str | None = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """H: every retrieved item carries an applicability verdict + reason."""
+        pairs = self.retrieve(
+            query=query, domain=domain, applicability=context, **kwargs)
+        return [{"item": item, "score": score,
+                 "applicability": applicability_verdict(item, context)}
+                for item, score in pairs]
 
     def retrieve(
         self, *, query: str, domain: str | None = None,
@@ -417,12 +472,13 @@ class BM25Retriever:
         if not include_counterevidence:
             items = [i for i in items if not i.counterevidence]
         if applicability:
-            # Only knowledge whose stated applicability actually matches the
-            # current context may transfer -- no blind cross-domain reuse.
-            terms = _tokens(applicability)
-            items = [i for i in items
-                     if not i.applicability or
-                     any(t in _tokens(" ".join(i.applicability)) for t in terms)]
+            # H: empty applicability is UNKNOWN, not universal. One-token
+            # overlap is NOT a transfer credential. Use an explicit evaluator
+            # that requires >=2 independent conditions matched AND no
+            # out-of-range condition triggered.
+            items = [i for i, v in (
+                (x, applicability_verdict(x, applicability)) for x in items)
+                if v["verdict"] == "APPLICABLE"]
 
         docs = [
             _tokens(f"{i.claim} {' '.join(i.applicability)} "
