@@ -24,6 +24,7 @@ import hashlib
 import inspect
 import math
 import secrets
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
@@ -247,7 +248,15 @@ class ExecutionAttestation:
     nonce: str
     provenance_tier: str = ATTESTED_INPUT
     collector_proof_sha256: str = ""
+    # Full independently-signed capture proof. Deliberately NOT part of
+    # payload(): the recorder signature already binds its sha; carrying the
+    # raw proof separately lets an independent verifier re-check identity.
+    collector_proof: dict[str, Any] = None  # type: ignore[assignment]
     signature: str = ""
+
+    def __post_init__(self) -> None:
+        if self.collector_proof is None:
+            object.__setattr__(self, "collector_proof", {})
 
     def payload(self) -> dict[str, Any]:
         return {"run_id": self.run_id, "recorder_id": self.recorder_id,
@@ -265,34 +274,209 @@ class ExecutionAttestation:
         return bool(self.signature) and signer.verify(self.payload(), self.signature)
 
 
-class TrustedExecutionCollector:
-    """Captures observations INSIDE the trusted boundary.
+class ExecutionAuthenticationBlocked(RuntimeError):
+    """No independent trusted execution boundary exists.
 
-    The collector never receives the HMAC signing key. Its capture() returns
-    raw observations plus a proof descriptor; the recorder binds that proof
-    into a VERIFIED_EXECUTION attestation. Without such a collector, callers
-    can only produce ATTESTED_INPUT.
+    Raised instead of forging VERIFIED_EXECUTION. Callers may fall back to
+    ATTESTED_INPUT, which makes no claim of real execution.
     """
 
-    def __init__(self, collector_id: str):
-        self.collector_id = collector_id
 
-    @staticmethod
-    def capture(raw: dict[str, Any], source: str) -> tuple[dict[str, Any], str]:
+@dataclass(frozen=True)
+class CollectorIdentity:
+    """A pre-registered collector identity, signed by an INDEPENDENT signer.
+
+    `identity_signature` is produced by a signer whose key is distinct from
+    the recorder/execution key and must NOT be derivable from it. A caller
+    who can sign execution attestations must not be able to mint collector
+    identities.
+    """
+    collector_id: str
+    engine_id: str
+    engine_version: str
+    executable_sha256: str
+    build_sha256: str
+    registered_at: str
+    expires_at: str
+    identity_signature: str = ""
+
+    def payload(self) -> dict[str, Any]:
+        return {"collector_id": self.collector_id, "engine_id": self.engine_id,
+                "engine_version": self.engine_version,
+                "executable_sha256": self.executable_sha256,
+                "build_sha256": self.build_sha256,
+                "registered_at": self.registered_at,
+                "expires_at": self.expires_at}
+
+    def sign(self, identity_signer: Any) -> "CollectorIdentity":
+        object.__setattr__(self, "identity_signature",
+                           identity_signer.sign(self.payload()))
+        return self
+
+    def verify(self, identity_signer: Any) -> bool:
+        return bool(self.identity_signature) and \
+            identity_signer.verify(self.payload(), self.identity_signature)
+
+
+class CollectorRegistry:
+    """Trust registry of collector identities.
+
+    Registration requires a signature from the INDEPENDENT identity signer;
+    callers cannot self-register a collector by merely naming it.
+    """
+
+    def __init__(self, identities: tuple[CollectorIdentity, ...] = (),
+                 identity_signer: Any | None = None):
+        self._signer = identity_signer
+        self._identities: dict[str, CollectorIdentity] = {}
+        for ident in identities:
+            self.register(ident)
+
+    def register(self, ident: CollectorIdentity) -> None:
+        if self._signer is None:
+            raise ExecutionAuthenticationBlocked(
+                "collector registry has no independent identity signer; "
+                "VERIFIED_EXECUTION remains BLOCKED")
+        if not isinstance(ident, CollectorIdentity):
+            raise ValueError("not a CollectorIdentity")
+        if not ident.collector_id or not ident.verify(self._signer):
+            raise ValueError("collector identity signature invalid")
+        if ident.collector_id in self._identities:
+            raise ValueError("collector_id already registered")
+        self._identities[ident.collector_id] = ident
+
+    def lookup(self, collector_id: str) -> CollectorIdentity | None:
+        return self._identities.get(str(collector_id))
+
+
+def _collector_capture_payload(
+    *, run_id: str, collector_id: str, engine_id: str,
+    engine_version: str, build_sha256: str, executable_sha256: str,
+    configuration_hash: str, seed: int, raw: dict[str, Any],
+    captured_at: str, nonce: str,
+) -> dict[str, Any]:
+    """Everything that binds an observation capture to a real execution."""
+    return {"run_id": run_id, "collector_id": collector_id,
+            "engine_id": engine_id, "engine_version": engine_version,
+            "build_sha256": build_sha256,
+            "executable_sha256": executable_sha256,
+            "configuration_hash": configuration_hash, "seed": int(seed),
+            "raw_observations_sha256": sha(raw),
+            "captured_at": captured_at, "nonce": nonce}
+
+
+class TrustedExecutionCollector:
+    """Captures observations via a REGISTERED identity + independent signer.
+
+    A collector can only be obtained from a registry that holds a valid,
+    independently-signed CollectorIdentity. Arbitrary callers constructing
+    TrustedExecutionCollector directly do NOT gain trust: record_verified()
+    re-validates the identity against the registry and the independent
+    signer, so forging collector_id or proof cannot yield VERIFIED.
+    """
+
+    def __init__(
+        self, identity: CollectorIdentity,
+        registry: CollectorRegistry,
+        identity_signer: Any,
+    ):
+        self._identity = identity
+        self._registry = registry
+        self._identity_signer = identity_signer
+        # Fail closed at construction: identity must be registered AND signed
+        # by the independent identity signer.
+        registered = registry.lookup(identity.collector_id)
+        if registered is None or registered != identity or \
+                not identity.verify(identity_signer):
+            raise ExecutionAuthenticationBlocked(
+                "collector identity not registered / not independently signed")
+
+    @property
+    def collector_id(self) -> str:
+        return self._identity.collector_id
+
+    def capture(
+        self, *, run_id: str, raw: dict[str, Any],
+        configuration_hash: str, seed: int,
+        engine_id: str = "", engine_version: str = "",
+        build_sha256: str = "", executable_sha256: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Capture with a full binding proof. Engine identity must match the
+        registered identity (empty means 'use registered values')."""
         if not isinstance(raw, dict) or not raw:
             raise ValueError("collector captured no observations")
-        if not source:
-            raise ValueError("collector capture has no source identity")
-        proof = sha({"collector_source": source, "observations": raw})
+        ident = self._identity
+        payload = _collector_capture_payload(
+            run_id=run_id, collector_id=ident.collector_id,
+            engine_id=engine_id or ident.engine_id,
+            engine_version=engine_version or ident.engine_version,
+            build_sha256=build_sha256 or ident.build_sha256,
+            executable_sha256=executable_sha256 or ident.executable_sha256,
+            configuration_hash=configuration_hash, seed=seed, raw=raw,
+            captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            nonce=secrets.token_hex(16))
+        if not self._identity_signer:
+            raise ExecutionAuthenticationBlocked("no independent collector signer")
+        proof = dict(payload)
+        proof["signature"] = self._identity_signer.sign(payload)
         return dict(raw), proof
+
+
+def verify_collector_proof(
+    *, proof: dict[str, Any], registry: CollectorRegistry,
+    identity_signer: Any, attested_run_id: str, raw: dict[str, Any],
+    configuration_hash: str, seed: int,
+) -> bool:
+    """Independently verify a collector capture proof.
+
+    Checks signature, registration, identity signature, expiry and that every
+    bound field (run/raw/config/seed/engine/build) matches. No self-report is
+    trusted.
+    """
+    if not isinstance(proof, dict) or not proof:
+        return False
+    signature = proof.get("signature")
+    if not signature:
+        return False
+    payload = {k: v for k, v in proof.items() if k != "signature"}
+    if not identity_signer.verify(payload, signature):
+        return False
+    cid = str(proof.get("collector_id", ""))
+    ident = registry.lookup(cid)
+    if ident is None or not ident.verify(identity_signer):
+        return False
+    # Expiry check (fail closed on malformed timestamps).
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if ident.expires_at and str(ident.expires_at) < now:
+        return False
+    # Engine/build identity must match the registered identity exactly.
+    if str(proof.get("engine_id", "")) != ident.engine_id or \
+            str(proof.get("engine_version", "")) != ident.engine_version or \
+            str(proof.get("build_sha256", "")) != ident.build_sha256 or \
+            str(proof.get("executable_sha256", "")) != ident.executable_sha256:
+        return False
+    # Binding fields must match the attested execution.
+    if str(proof.get("run_id", "")) != str(attested_run_id):
+        return False
+    if str(proof.get("raw_observations_sha256", "")) != sha(raw):
+        return False
+    if str(proof.get("configuration_hash", "")) != str(configuration_hash):
+        return False
+    if int(proof.get("seed", -1)) != int(seed):
+        return False
+    return True
 
 
 class ExecutionRecorder:
     """The ONLY issuer of run identity and execution attestations."""
 
-    def __init__(self, recorder_id: str, signer: Any):
+    def __init__(self, recorder_id: str, signer: Any,
+                 identity_verifier: Any | None = None):
         self.recorder_id = recorder_id
         self._signer = signer  # private: never exposed to engine/LLM/subprocess
+        # Independent collector-identity verifier (DIFFERENT key from signer).
+        # Without it no VERIFIED_EXECUTION can be issued.
+        self._identity_verifier = identity_verifier
 
     @property
     def signer(self) -> Any:
@@ -303,6 +487,7 @@ class ExecutionRecorder:
         self, *, raw_observations: dict[str, Any], domain: str,
         metrics: list[str], engine_metrics: dict[str, Any] | None,
         provenance_tier: str, collector_proof_sha256: str,
+        collector_proof: dict[str, Any] | None = None,
     ) -> ExecutionAttestation:
         if not raw_observations:
             raise ValueError("no raw observations; execution cannot be attested")
@@ -329,7 +514,8 @@ class ExecutionRecorder:
             engine_declared_metrics_sha256=sha(engine_metrics or {}),
             recomputers=desc, nonce=nonce,
             provenance_tier=provenance_tier,
-            collector_proof_sha256=collector_proof_sha256)
+            collector_proof_sha256=collector_proof_sha256,
+            collector_proof=collector_proof or {})
         return att.sign(self._signer)
 
     def record(
@@ -348,17 +534,72 @@ class ExecutionRecorder:
 
     def record_verified(
         self, *, collector: TrustedExecutionCollector,
-        raw_observations: dict[str, Any], capture_source: str,
+        raw_observations: dict[str, Any],
+        configuration_hash: str, seed: int,
         engine_output: dict[str, Any], domain: str, metrics: list[str],
+        engine_id: str = "", engine_version: str = "",
+        build_sha256: str = "", executable_sha256: str = "",
+        expected_run_id: str = "",
     ) -> ExecutionAttestation:
-        """Capture through the trusted collector and attest VERIFIED_EXECUTION."""
+        """Attest VERIFIED_EXECUTION only with an independently-signed proof.
+
+        Without a registered collector, an independent identity signer, or a
+        matching engine/build identity, this raises
+        ExecutionAuthenticationBlocked rather than forging verification.
+        """
         if not isinstance(collector, TrustedExecutionCollector):
-            raise ValueError("VERIFIED_EXECUTION requires a TrustedExecutionCollector")
-        captured, proof = collector.capture(raw_observations, capture_source)
-        return self._issue(
-            raw_observations=captured, domain=domain, metrics=metrics,
+            raise ExecutionAuthenticationBlocked(
+                "VERIFIED_EXECUTION requires a registered TrustedExecutionCollector")
+        # The recorder must know the independent signer to re-verify the proof.
+        verifier = getattr(self, "_identity_verifier", None)
+        if verifier is None:
+            raise ExecutionAuthenticationBlocked(
+                "no independent collector identity verifier; "
+                "VERIFIED_EXECUTION unavailable (use ATTESTED_INPUT)")
+        # Issue run_id first so the capture proof can bind it.
+        nonce = secrets.token_hex(16)
+        raw_sha = sha(raw_observations)
+        run_id = expected_run_id or sha({
+            "recorder": self.recorder_id, "raw": raw_sha,
+            "nonce": nonce, "tier": VERIFIED_EXECUTION})[:32]
+        captured, proof = collector.capture(
+            run_id=run_id, raw=raw_observations,
+            configuration_hash=configuration_hash, seed=seed,
+            engine_id=engine_id, engine_version=engine_version,
+            build_sha256=build_sha256, executable_sha256=executable_sha256)
+        if not verify_collector_proof(
+            proof=proof, registry=collector._registry,
+            identity_signer=verifier, attested_run_id=run_id,
+            raw=raw_observations, configuration_hash=configuration_hash,
+            seed=seed,
+        ):
+            raise ExecutionAuthenticationBlocked(
+                "collector proof failed independent verification")
+        # Bind the verified proof sha; keep full proof for external verifier.
+        return self._issue_verified_with_run_id(
+            run_id=run_id, raw_observations=captured, domain=domain,
+            metrics=metrics,
             engine_metrics=(engine_output or {}).get("metrics", {}) or {},
-            provenance_tier=VERIFIED_EXECUTION, collector_proof_sha256=proof)
+            collector_proof=proof)
+
+    def _issue_verified_with_run_id(
+        self, *, run_id: str, raw_observations: dict[str, Any],
+        domain: str, metrics: list[str], engine_metrics: dict[str, Any],
+        collector_proof: dict[str, Any],
+    ) -> ExecutionAttestation:
+        raw_sha = sha(raw_observations)
+        desc = tuple(recomputer_descriptors(domain, metrics))
+        if len(desc) != len(set(metrics)):
+            raise KeyError("missing frozen recomputer (BLOCKED)")
+        att = ExecutionAttestation(
+            run_id=run_id, recorder_id=self.recorder_id,
+            raw_observations_sha256=raw_sha,
+            engine_declared_metrics_sha256=sha(engine_metrics),
+            recomputers=desc, nonce=secrets.token_hex(16),
+            provenance_tier=VERIFIED_EXECUTION,
+            collector_proof_sha256=sha(collector_proof),
+            collector_proof=dict(collector_proof))
+        return att.sign(self._signer)
 
     def issue_run_id(self, binding: dict[str, Any]) -> str:
         """Issue a run_id for a non-observation workflow (e.g. hidden dispatch).

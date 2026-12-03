@@ -179,20 +179,29 @@ class TestP0ExecutionIdentity:
         assert a1.raw_observations_sha256 == a2.raw_observations_sha256
         assert rec.verify(a1, raw) and rec.verify(a2, raw)
 
-    def test_verified_execution_requires_collector_proof(self):
+    def test_verified_execution_blocked_without_trust_boundary(self):
+        from research_runtime.execution_record import (
+            ExecutionAuthenticationBlocked, CollectorIdentity,
+            CollectorRegistry, TrustedExecutionCollector)
+        # A recorder with NO independent identity verifier cannot attest
+        # VERIFIED_EXECUTION, even if a caller hands it a collector object.
         rec = _recorder()
-        with pytest.raises(ValueError, match="TrustedExecutionCollector"):
+        with pytest.raises(ExecutionAuthenticationBlocked):
             rec.record_verified(collector=object(),
                                 raw_observations={"values": [1.0]},
-                                capture_source="fake", engine_output={},
-                                domain="generic", metrics=["mean"])
-        collector = TrustedExecutionCollector("cap_01")
-        good = rec.record_verified(
-            collector=collector, raw_observations={"values": [1.0]},
-            capture_source="trusted://in-process", engine_output={},
-            domain="generic", metrics=["mean"])
-        assert good.provenance_tier == VERIFIED_EXECUTION
-        assert good.collector_proof_sha256
+                                configuration_hash="cfg", seed=1,
+                                engine_output={}, domain="generic",
+                                metrics=["mean"])
+        # A self-declared collector cannot even be CONSTRUCTED without a
+        # registered, independently-signed identity.
+        fake_ident = CollectorIdentity(
+            collector_id="cap_01", engine_id="evil", engine_version="1",
+            executable_sha256="x", build_sha256="x",
+            registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z")
+        with pytest.raises(ExecutionAuthenticationBlocked):
+            TrustedExecutionCollector(
+                fake_ident, CollectorRegistry(), _signer())
 
     def test_attested_input_is_not_verified_execution(self):
         rec = _recorder()
@@ -227,3 +236,113 @@ class TestP0RecomputerBindingFix:
         # The real descriptor still resolves to the ORIGINAL compute body.
         resolved = resolve_recomputer(r.descriptor())
         assert resolved is not None and resolved.compute({"values": [1, 2, 3]}) == 2.0
+
+
+class TestP0TrustedExecutionBoundary:
+    """N01-N04: independent collector identity / real execution proof."""
+    def _identity_signer(self):
+        # Deliberately DIFFERENT key from the execution recorder signer.
+        from research_runtime.memory import ReceiptSigner
+        return ReceiptSigner(b"independent-identity-key-0123456789")
+
+    def _registry(self, signer, *, build="good-build-sha", engine="real-engine"):
+        from research_runtime.execution_record import CollectorIdentity, CollectorRegistry
+        identity = CollectorIdentity(
+            collector_id="collector_real_01", engine_id=engine,
+            engine_version="2.1", executable_sha256="exec-abc",
+            build_sha256=build, registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z").sign(signer)
+        return CollectorRegistry((identity,), signer), identity
+
+    def _verified_recorder(self, identity_signer):
+        from research_runtime.execution_record import ExecutionRecorder
+        return ExecutionRecorder("rec_verified", _signer(),
+                                 identity_verifier=identity_signer)
+
+    def test_N01_forged_collector_cannot_get_verified(self):
+        from research_runtime.execution_record import (
+            CollectorIdentity, CollectorRegistry, TrustedExecutionCollector,
+            ExecutionAuthenticationBlocked)
+        ident_signer = self._identity_signer()
+        registry, _ = self._registry(ident_signer)
+        forged = CollectorIdentity(
+            collector_id="collector_fake", engine_id="evil", engine_version="1",
+            executable_sha256="x", build_sha256="x",
+            registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z")  # unsigned
+        with pytest.raises(ExecutionAuthenticationBlocked):
+            TrustedExecutionCollector(forged, registry, ident_signer)
+
+    def test_real_verified_execution_with_independent_boundary(self):
+        from research_runtime.execution_record import TrustedExecutionCollector
+        ident_signer = self._identity_signer()
+        registry, identity = self._registry(ident_signer)
+        collector = TrustedExecutionCollector(identity, registry, ident_signer)
+        rec = self._verified_recorder(ident_signer)
+        att = rec.record_verified(
+            collector=collector, raw_observations={"values": [1.0, 2.0, 3.0]},
+            configuration_hash="cfg-real", seed=1,
+            engine_output={"metrics": {"mean": 2.0}}, domain="generic",
+            metrics=["mean"], engine_id=identity.engine_id,
+            engine_version=identity.engine_version,
+            build_sha256=identity.build_sha256,
+            executable_sha256=identity.executable_sha256)
+        assert att.provenance_tier == VERIFIED_EXECUTION
+        assert att.collector_proof_sha256 and att.collector_proof["signature"]
+
+    def test_N03_unknown_runner_engine_identity_rejected(self):
+        from research_runtime.execution_record import (
+            TrustedExecutionCollector, ExecutionAuthenticationBlocked)
+        ident_signer = self._identity_signer()
+        registry, identity = self._registry(ident_signer)
+        collector = TrustedExecutionCollector(identity, registry, ident_signer)
+        rec = self._verified_recorder(ident_signer)
+        with pytest.raises(ExecutionAuthenticationBlocked):
+            rec.record_verified(
+                collector=collector, raw_observations={"values": [1.0]},
+                configuration_hash="cfg", seed=1, engine_output={},
+                domain="generic", metrics=["mean"],
+                engine_id="UNKNOWN_ENGINE",  # mismatch with registered identity
+                engine_version=identity.engine_version,
+                build_sha256=identity.build_sha256,
+                executable_sha256=identity.executable_sha256)
+
+    def test_N04_runner_build_mismatch_rejected(self):
+        from research_runtime.execution_record import (
+            TrustedExecutionCollector, ExecutionAuthenticationBlocked)
+        ident_signer = self._identity_signer()
+        registry, identity = self._registry(ident_signer)
+        collector = TrustedExecutionCollector(identity, registry, ident_signer)
+        rec = self._verified_recorder(ident_signer)
+        with pytest.raises(ExecutionAuthenticationBlocked):
+            rec.record_verified(
+                collector=collector, raw_observations={"values": [1.0]},
+                configuration_hash="cfg", seed=1, engine_output={},
+                domain="generic", metrics=["mean"],
+                engine_id=identity.engine_id,
+                engine_version=identity.engine_version,
+                build_sha256="WRONG_BUILD_SHA",
+                executable_sha256=identity.executable_sha256)
+
+    def test_tampered_raw_breaks_proof(self):
+        from research_runtime.execution_record import (
+            TrustedExecutionCollector, verify_collector_proof)
+        ident_signer = self._identity_signer()
+        registry, identity = self._registry(ident_signer)
+        collector = TrustedExecutionCollector(identity, registry, ident_signer)
+        _, proof = collector.capture(
+            run_id="r1", raw={"values": [1.0]}, configuration_hash="cfg", seed=1,
+            engine_id=identity.engine_id, engine_version=identity.engine_version,
+            build_sha256=identity.build_sha256,
+            executable_sha256=identity.executable_sha256)
+        assert not verify_collector_proof(
+            proof=proof, registry=registry, identity_signer=ident_signer,
+            attested_run_id="r1", raw={"values": [999.0]},  # tampered
+            configuration_hash="cfg", seed=1)
+
+    def test_attested_input_never_upgrades(self):
+        rec = _recorder()
+        att = rec.record(engine_output={}, raw_observations={"values": [1.0]},
+                         domain="generic", metrics=["mean"])
+        assert att.provenance_tier == ATTESTED_INPUT
+        assert not att.collector_proof_sha256

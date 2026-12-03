@@ -97,6 +97,8 @@ class EvidenceChain:
     def __init__(
         self, root: str | Path, *, frozen_contract_sha: str,
         attestation_verifier: Any | None = None,
+        collector_registry: Any | None = None,
+        collector_identity_verifier: Any | None = None,
     ):
         # P1-4: contract SHA is MANDATORY and runtime-injected. No empty-string
         # default: an unbound chain cannot be constructed at all.
@@ -114,6 +116,9 @@ class EvidenceChain:
         # B: injected verifier for recorder-signed attestations. Without one,
         # signature validity is not claimed (structural checks still apply).
         self.attestation_verifier = attestation_verifier
+        # P0-1: independent collector trust boundary for VERIFIED_EXECUTION.
+        self.collector_registry = collector_registry
+        self.collector_identity_verifier = collector_identity_verifier
 
     @staticmethod
     def _safe_id(value: str, label: str) -> str:
@@ -447,9 +452,30 @@ class EvidenceChain:
                         ATTESTED_INPUT, VERIFIED_EXECUTION, _PROVENANCE_TIERS)
                     if att.provenance_tier not in _PROVENANCE_TIERS:
                         failed.append("provenance_tier_invalid")
-                    if att.provenance_tier == VERIFIED_EXECUTION and \
-                            not att.collector_proof_sha256:
-                        failed.append("verified_execution_missing_collector_proof")
+                    if att.provenance_tier == VERIFIED_EXECUTION:
+                        if not att.collector_proof_sha256:
+                            failed.append("verified_execution_missing_collector_proof")
+                        proof = att.collector_proof or {}
+                        if _exec_sha(proof) != att.collector_proof_sha256:
+                            failed.append("collector_proof_sha_mismatch")
+                        if self.collector_registry is None or \
+                                self.collector_identity_verifier is None:
+                            # No independent trust boundary -> cannot certify
+                            # VERIFIED_EXECUTION. Fail closed.
+                            failed.append("collector_trust_boundary_missing")
+                        else:
+                            from .execution_record import verify_collector_proof
+                            if not verify_collector_proof(
+                                proof=proof,
+                                registry=self.collector_registry,
+                                identity_signer=self.collector_identity_verifier,
+                                attested_run_id=str(att.run_id),
+                                raw=pure_raw,
+                                configuration_hash=str(rec.get(
+                                    "configuration_hash", "")),
+                                seed=int((rec.get("random_seeds") or [0])[0]),
+                            ):
+                                failed.append("collector_proof_invalid")
                     # B: fail CLOSED when no verifier is injected -- a missing
                     # trust anchor is never treated as a valid signature.
                     if self.attestation_verifier is None:
