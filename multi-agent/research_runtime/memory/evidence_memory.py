@@ -133,6 +133,14 @@ class ValidationReceipt(BaseModel):
             "version": item.version,
             "domain": item.domain,
             "objective_id": item.domain,  # objective/domain namespace
+            # Bind the remaining mutable payload fields too, so no post-sign
+            # mutation of the committed item can change what was certified.
+            "confidence": item.confidence,
+            "origin": item.origin,
+            "note": item.note,
+            "claim_structure": item.claim_structure,
+            "created_at": item.created_at,
+            "parent_id": item.parent_id,
         }
 
     @field_validator("manifest_sha256", "validation_rule_sha256",

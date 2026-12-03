@@ -143,11 +143,13 @@ def theory_discrimination(theories: list[dict[str, Any]],
     matches = sum(1 for p in preds if p in observed)
     has_evidence = bool(results) and matches >= 2 and _substantive(design, 4)
     return {"score": 1.0 if has_evidence else 0.0,
-            "status": "ASSESSED" if has_evidence else "UNDISCRIMINATING_EXPERIMENT",
+            # Results are runner-reported: structural screening only.
+            "status": "SCREENING_ONLY" if has_evidence else "UNDISCRIMINATING_EXPERIMENT",
             "criteria": {"different_predictions": len(set(preds)) >= 2,
                          "discriminating_experiment_result": has_evidence,
                          "self_report_ignored": True,
-                         "predictions_matched_by_observation": matches}}
+                         "predictions_matched_by_observation": matches,
+                         "external_verification": "NOT_AVAILABLE"}}
 
 
 def experiment_design_quality(experiments: list[dict[str, Any]]) -> dict[str, Any]:
@@ -205,12 +207,16 @@ def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
             contradictory += 1
     n = max(1, len(evidence))
     raw = (consistent - contradictory) / n
+    # G: even with anchors, this is only STRUCTURAL SCREENING -- the runner
+    # could invent the ids. A verified judgment requires an external evidence
+    # resolver; without one we never claim ASSESSED/verified.
     return {"score": max(0.0, min(1.0, raw)), "consistent": consistent,
-            "contradictory": contradictory, "status": "ASSESSED",
+            "contradictory": contradictory, "status": "SCREENING_ONLY",
             "criteria": {"evidence_id_present": consistent > 0,
                          "raw_observation_bound": consistent > 0,
                          "conclusion_bound": consistent > 0,
-                         "self_report_ignored": True}}
+                         "self_report_ignored": True,
+                         "external_verification": "NOT_AVAILABLE"}}
 
 
 def blind_review_metric(name: str) -> dict[str, Any]:

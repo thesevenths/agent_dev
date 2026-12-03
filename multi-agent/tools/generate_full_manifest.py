@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = subprocess.check_output(
+BASELINE = "c744396abf33d61fa2ad6a417ddaf94d677c3d95"  # directive-fixed baseline
+REPAIR_HEAD = subprocess.check_output(
     ["git", "rev-parse", "HEAD"], cwd=ROOT.parent, text=True).strip()
 
 # Known-executed test modules (from the test commands in the final report).
@@ -66,8 +67,11 @@ def static_refs(path: Path, all_modules: dict[str, str]) -> tuple[list[str], lis
 
 
 def main() -> None:
-    tracked = subprocess.check_output(
-        ["git", "ls-files"], cwd=ROOT.parent, text=True).splitlines()
+    # core.quotePath=false + -z: Chinese filenames must round-trip exactly.
+    raw = subprocess.check_output(
+        ["git", "-c", "core.quotePath=false", "ls-files", "-z"],
+        cwd=ROOT.parent)
+    tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
     tracked = [p[len("multi-agent/"):] for p in tracked
                if p.startswith("multi-agent/")]
     # reverse import index for caller hints
@@ -94,6 +98,13 @@ def main() -> None:
                 if m in modules and modules[m] != rel:
                     callers[modules[m]].add(rel)
 
+    base_raw = subprocess.check_output(
+        ["git", "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only",
+         "-z", BASELINE], cwd=ROOT.parent)
+    base_files = {p.decode("utf-8")[len("multi-agent/"):]
+                  for p in base_raw.split(b"\0") if p and
+                  p.decode("utf-8").startswith("multi-agent/")}
+
     entries = []
     for rel in sorted(tracked):
         p = ROOT / rel
@@ -115,6 +126,8 @@ def main() -> None:
             audit, evidence = "DATA_ASSET", "non-executable data; recorded by hash/size"
         else:
             audit, evidence = "NOT_AUDITED", "asset; presence != audit"
+        if rel not in base_files:
+            audit, evidence = "NEW_REPAIR_FILE", "created after fixed baseline"
         entries.append({
             "path": rel, "type": kind,
             "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
@@ -124,12 +137,16 @@ def main() -> None:
             "test_evidence": evidence,
         })
 
+    # Report both the fixed audit baseline and the repair HEAD that contains
+    # the new files; do not conflate them.
     out = ROOT / "FULL_SOURCE_MANIFEST.json"
     out.write_text(json.dumps({
         "baseline_commit": BASELINE,
+        "repair_head_commit": REPAIR_HEAD,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "file_count": len(entries),
-        "note": "inclusion in this manifest is NOT an audit verdict",
+        "note": ("inclusion is NOT an audit verdict; files added after the "
+                 "baseline are marked audit_status=NEW_REPAIR_FILE"),
         "files": entries,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"wrote {out}: {len(entries)} files")

@@ -14,7 +14,8 @@ multi-OS/multi-Python CI matrix not available locally (no CI runner credentials)
 | C | P1 | `score_bundle()` scored in parent process; different trust boundary than `score()` | Bundle scoring moved into the isolated worker; parent never reads cases; worker returns only score/status/task/bundle sha/rubric sha/signed result; timeout/crash => SCORING_FAILED |
 | D | P1 | No per-task rubric binding; a bundle could meet another task's rubric | Worker selects rubric by exact `task_id`; unknown/duplicate/missing ids fail closed; results stored per (task, seed) |
 | E | P1 | JSONL + in-memory set not atomic across processes | SQLite `QueryLedger` with `UNIQUE(campaign,hidden_set,gen,arm,task,seed)` + `BEGIN IMMEDIATE`; hash-chained signed records; tamper/delete fails closed |
-| F | P1 | Hidden scores averaged across tasks per seed; `hidden_terminal` placeholder id; single task with many seeds could look powered | Per (arm, task_id, seed, score) records; paired on identical task+seed; task-level independent units; preregistered min_tasks/mme/alpha/stopping/Bonferroni; single task always INCONCLUSIVE |
+| F | P1 | Hidden scores averaged across tasks per seed; `hidden_terminal` placeholder id; single task with many seeds could look powered | Per (arm, task_id, seed, score) records; paired on identical task+seed; task-level independent units; preregistered min_tasks/mme/alpha/stopping/Bonferroni; single task always INCONCLUSIVE; Bonferroni-corrected alpha passed into the
+  gate (PROMOTE remains reachable with sufficient task-level evidence) |
 | G | P1 | `supports_conclusion` / `distinguishes_theories` self-reported booleans treated as credentials; criteria unconditionally True; unknown metrics mixed into score | Evidence judgment requires real evidence_id + raw_observation_ref + claim; theory discrimination requires actual results matching predictions; criteria reflect checks; unknown => INCONCLUSIVE excluded from denominator |
 | H | P1 | Empty applicability auto-passed; one-token overlap authorized transfer | `applicability_verdict`: empty=UNKNOWN; one token insufficient; >=2 conditions; out-of-range/counterevidence veto; state-aware target verification; per-item verdict+reason |
 | I | P0 | ARR 1.0 rebuild dropped `content_sha256` | Restore canonical stored hash + version; recompute and reject drift; Critic review hash must equal emitted hash |
@@ -22,9 +23,10 @@ multi-OS/multi-Python CI matrix not available locally (no CI runner credentials)
 
 ## 2. File-level audit ledger
 
-`FULL_SOURCE_MANIFEST.json` (949 entries, baseline pinned). Status distribution:
-STATIC_REVIEW 529, DOCUMENTED 159, NOT_EXECUTED 158, EXECUTED 56,
-DATA_ASSET 27, NOT_AUDITED 20. Inclusion is explicitly NOT an audit verdict.
+`FULL_SOURCE_MANIFEST.json` (954 entries: all 949 baseline files + 5 repair
+  files, baseline_commit=c744396a, repair_head recorded separately). Status distribution:
+STATIC_REVIEW 527, DOCUMENTED 159, NOT_EXECUTED 158, EXECUTED 56,
+DATA_ASSET 27, NOT_AUDITED 22, NEW_REPAIR_FILE 5. Inclusion is explicitly NOT an audit verdict.
 
 ## 3. Critical state call paths
 
@@ -72,6 +74,9 @@ Engine metrics are never accepted as raw observations.
 
 1. Real LLM/SciNet++ E2E, all scientific capability dimensions.
 2. Full OS/Python CI matrix.
+2a. Production engines do not emit `raw_observations`, so the attested
+   promotion path is BLOCKED for real runs until an engine adapter supplies
+   genuine predictions/targets/trades/trajectories. No fake adapter added.
 3. External trust root: HMAC keys from environment; a host compromise can forge.
 4. Recomputer `source_sha256` is file-level; fine-grained function-body diffing
    requires a stronger source registry.

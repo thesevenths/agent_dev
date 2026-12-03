@@ -119,6 +119,13 @@ class QueryLedger:
             except sqlite3.IntegrityError as exc:
                 raise RuntimeError(
                     f"hidden query already consumed: {rec.key()}") from exc
+            # E: persist count + tip so deleting the LAST row is detectable.
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(k,v) VALUES('row_count',?)",
+                (str(conn.execute("SELECT COUNT(*) FROM queries").fetchone()[0]),))
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(k,v) VALUES('tip_sha',?)",
+                (digest,))
             conn.commit()
         return rec
 
@@ -127,6 +134,9 @@ class QueryLedger:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM queries ORDER BY rowid").fetchall()
+            meta = {r[0]: r[1] for r in conn.execute("SELECT k,v FROM meta")}
+        if rows and meta.get("row_count") != str(len(rows)):
+            return False  # a row was deleted (including the tip)
         prev = ""
         for r in rows:
             payload = {"campaign_id": r[0], "hidden_set_sha256": r[1],
@@ -145,4 +155,6 @@ class QueryLedger:
                 if not self.signer.verify(rec.payload(), r[11]):
                     return False
             prev = r[10]
+        if meta.get("tip_sha", "") != prev:
+            return False
         return True

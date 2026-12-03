@@ -405,10 +405,13 @@ class EvidenceChain:
                             rec.get("raw_observations_sha256") != \
                             att.raw_observations_sha256:
                         failed.append("raw_observations_mismatch")
-                    if self.attestation_verifier is not None and \
-                            not self.attestation_verifier(
-                                att, (run or {}).get(
-                                    "execution_attestation_signature", "")):
+                    # B: fail CLOSED when no verifier is injected -- a missing
+                    # trust anchor is never treated as a valid signature.
+                    if self.attestation_verifier is None:
+                        failed.append("execution_attestation_verifier_missing")
+                    elif not self.attestation_verifier(
+                            att, (run or {}).get(
+                                "execution_attestation_signature", "")):
                         failed.append("execution_attestation_signature_invalid")
                 # Recompute ONLY the metrics named in the attestation.
                 claimed = rec.get("metrics", {}) or {}

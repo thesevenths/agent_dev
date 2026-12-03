@@ -672,25 +672,21 @@ def run_recursive_harness_rsi_campaign(
                 "excluded_tasks": sorted(set(per_task) - set(eligible))}
             continue
         samples = [s for v in eligible.values() for s in v]
-        final_gate = paired_promotion_gate(
-            samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
-            group_by_task=True)
-        # Bonferroni across non-baseline arms (frozen correction). The paired
-        # gate uses its own fixed alpha; we record the corrected threshold and
-        # degrade to INCONCLUSIVE rather than claiming unmodeled significance.
+        # Bonferroni across non-baseline arms: pass the CORRECTED alpha into
+        # the gate so significance is judged at the preregistered threshold.
         n_arms = max(1, len(cfg.arms) - 1)
         corrected_alpha = cfg.alpha / n_arms
-        if final_gate.decision == "PROMOTE" and n_arms > 1:
-            final_gate = PairedResult(
-                final_gate.n, final_gate.mean_delta,
-                final_gate.ci95_low, final_gate.ci95_high,
-                cfg.mme, cfg.min_seeds, final_gate.regressions, "REJECT",
-                f"multiple comparisons: bonferroni alpha={corrected_alpha:.4g} "
-                "not applied inside paired_gate; verdict INCONCLUSIVE")
+        final_gate = paired_promotion_gate(
+            samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
+            group_by_task=True, alpha=corrected_alpha)
+        multiplicity_note = (
+            f"bonferroni alpha={corrected_alpha:.4g} applied in paired gate"
+            if n_arms > 1 else "")
         final_gates[arm] = final_gate
         result.statistical_report.setdefault("gates", {})[arm] = {
             "decision": final_gate.decision,
             "n_tasks": len(eligible), "alpha": corrected_alpha,
+            "multiplicity_note": multiplicity_note,
             "per_task": {t: {"n_seeds": len(v),
                              "mean_delta": sum(
                                  s.candidate_score - s.baseline_score

@@ -83,6 +83,7 @@ class PairedResult:
 def paired_promotion_gate(
     samples: list[PairedSample], *, mme: float = 0.10,
     min_seeds: int = 3, group_by_task: bool = False,
+    alpha: float = 0.05,
 ) -> PairedResult:
     """One decision from paired evidence. No single-seed promotion.
 
@@ -116,7 +117,11 @@ def paired_promotion_gate(
     mean = _mean(deltas)
     std = _sample_std(deltas)
     se = std / math.sqrt(n) if n > 0 else 0.0
-    margin = _t_critical(n) * se
+    # Bonferroni-capable alpha: use a normal critical value scaled from the
+    # 95% default so a stricter (corrected) alpha widens the CI honestly.
+    import statistics
+    z = statistics.NormalDist().inv_cdf(1.0 - min(0.5, max(0.001, alpha)) / 2.0)
+    margin = z * se * (_t_critical(n) / 1.96)  # small-sample inflation
     low, high = mean - margin, mean + margin
     regressions = sum(1 for d in deltas if d < 0)
 
