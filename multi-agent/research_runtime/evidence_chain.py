@@ -182,9 +182,6 @@ class EvidenceChain:
         if missing:
             raise ValueError(f"engine output lacks provenance: {missing}")
         safe_decision = self._safe_id(decision_id, "decision_id")
-        run_id = self._safe_id(
-            str(engine_output.get("run_id") or safe_decision), "run_id")
-        evidence_id = f"{safe_decision}_{run_id}"
         # B: persist ONLY genuine raw observations -- NEVER engine.metrics.
         # The engine's declared metrics stay in the attestation for mismatch
         # detection, but cannot certify themselves.
@@ -196,6 +193,14 @@ class EvidenceChain:
         attestation = recorder.record(
             engine_output=engine_output, raw_observations=raw_observations,
             domain=domain, metrics=list(declared.keys()))
+        # P0-1: the RECORDER is the sole run_id issuer. The engine-supplied
+        # run_id is only an audit hint and is NEVER used as authoritative
+        # identity for manifest / run record / attestation.
+        engine_run_id = str(engine_output.get("run_id") or "")
+        if not getattr(recorder, "recorder_id", None):
+            raise ValueError("recorder has no recorder_id; cannot attest")
+        run_id = self._safe_id(str(attestation.run_id), "run_id")
+        evidence_id = f"{safe_decision}_{run_id}"
         raw_payload = dict(raw_observations)
         raw_payload["run_id"] = run_id
         raw_payload["execution_attestation_sha256"] = _exec_sha(
@@ -211,6 +216,9 @@ class EvidenceChain:
             self._declared_hash_mismatches[evidence_id] = declared_hash
         self.record_run({
             "run_id": run_id,
+            # P0-1: engine-claimed id kept ONLY as an audit hint, never used
+            # as authority; divergence from recorder run_id is flagged.
+            "engine_claimed_run_id": engine_run_id,
             "dataset_version": engine_output["dataset_version"],
             "split_hash": engine_output.get("split_hash", ""),
             "configuration_hash": engine_output["configuration_hash"],
@@ -296,17 +304,36 @@ class EvidenceChain:
     def recompute_metrics(
         raw: dict[str, Any], domain: str = "generic",
         metrics: list[str] | None = None,
+        descriptors: list[dict[str, str]] | None = None,
     ) -> dict[str, float]:
-        """B: recompute ONLY from raw observations via frozen recomputers.
+        """Recompute ONLY from raw observations via frozen recomputers.
 
         An engine-provided `metrics` dict is NEVER read here -- that would be
-        self-attestation. Missing raw observations / recomputer -> no value
-        (INCONCLUSIVE), never a fabricated score.
+        self-attestation. When ``descriptors`` are supplied (from the signed
+        attestation), each metric is recomputed with the EXACT historical
+        recomputer version/source recorded at attestation time, so changing
+        an implementation cannot rewrite old evidence. Missing recomputer ->
+        no value (INCONCLUSIVE), never a fabricated score.
         """
-        from .execution_record import REGISTRY
+        from .execution_record import REGISTRY, resolve_recomputer
+        out: dict[str, float] = {}
+        # If descriptors are given, they are the authority for both the metric
+        # names and their implementations.
+        if descriptors is not None:
+            for desc in descriptors:
+                m = str(desc.get("metric", ""))
+                r = resolve_recomputer(desc)
+                if r is None:
+                    continue  # unresolvable version -> INCONCLUSIVE
+                try:
+                    v = r.compute(raw)
+                    if math.isfinite(v):
+                        out[m] = v
+                except (TypeError, ValueError, KeyError, ZeroDivisionError):
+                    continue
+            return out
         names = metrics if metrics is not None else [
             m for (d, m) in REGISTRY if d == domain]
-        out: dict[str, float] = {}
         for m in names:
             r = REGISTRY.get((domain, m))
             if r is None:
@@ -395,6 +422,16 @@ class EvidenceChain:
                 if att is None or not att_payload:
                     failed.append("execution_attestation_missing")
                 else:
+                    # P0-1: run_id must be IDENTICAL across manifest, run
+                    # record and attestation. Engine-claimed ids never count.
+                    m_run = str(rec.get("run_id", ""))
+                    r_run = str((run or {}).get("run_id", ""))
+                    if not (m_run == r_run == str(att.run_id)):
+                        failed.append("run_id_triad_mismatch")
+                    # engine-claimed id is stored ONLY as an audit hint; a
+                    # divergence does NOT invalidate the chain because the
+                    # recorder id is authoritative and the triad already
+                    # matched above.
                     if run_att != att_payload:
                         failed.append("execution_attestation_run_mismatch")
                     # Framework-added envelope fields are NOT observations.
@@ -405,6 +442,14 @@ class EvidenceChain:
                             rec.get("raw_observations_sha256") != \
                             att.raw_observations_sha256:
                         failed.append("raw_observations_mismatch")
+                    # P0-1: provenance tier + recorder identity + collector proof.
+                    from .execution_record import (
+                        ATTESTED_INPUT, VERIFIED_EXECUTION, _PROVENANCE_TIERS)
+                    if att.provenance_tier not in _PROVENANCE_TIERS:
+                        failed.append("provenance_tier_invalid")
+                    if att.provenance_tier == VERIFIED_EXECUTION and \
+                            not att.collector_proof_sha256:
+                        failed.append("verified_execution_missing_collector_proof")
                     # B: fail CLOSED when no verifier is injected -- a missing
                     # trust anchor is never treated as a valid signature.
                     if self.attestation_verifier is None:
@@ -413,11 +458,22 @@ class EvidenceChain:
                             att, (run or {}).get(
                                 "execution_attestation_signature", "")):
                         failed.append("execution_attestation_signature_invalid")
-                # Recompute ONLY the metrics named in the attestation.
+                    # P0-1: recomputer descriptors must resolve to REAL frozen
+                    # implementations with matching version + source SHA.
+                    from .execution_record import resolve_recomputer
+                    for d in att.recomputers:
+                        if resolve_recomputer(d) is None:
+                            failed.append(
+                                "recomputer_descriptor_unresolved:"
+                                f"{d.get('domain')}/{d.get('metric')}/"
+                                f"{d.get('version')}")
+                # Recompute from raw using the EXACT historical descriptors
+                # recorded in the attestation (never engine.metrics).
                 claimed = rec.get("metrics", {}) or {}
+                desc = (att.recomputers if att is not None else None)
                 recomputed = self.recompute_metrics(
                     raw, domain=str(rec.get("domain", "generic")),
-                    metrics=list(claimed.keys()))
+                    metrics=list(claimed.keys()), descriptors=desc)
                 for k, v in claimed.items():
                     if k not in recomputed:
                         failed.append(f"recomputer_missing:{k}")

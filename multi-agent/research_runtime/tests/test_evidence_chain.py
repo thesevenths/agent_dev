@@ -25,8 +25,10 @@ def _fixture(tmp_path):
                      raw_observations=raw_obs, domain="generic", metrics=["mean"])
     raw_payload = dict(raw_obs)
     raw_path, raw_hash = c.store_raw_data("ev1", raw_payload)
+    authority_run_id = att.run_id  # recorder-issued authority
     run = {
-        "run_id": "run1", "dataset_version": "ds1", "configuration_hash": "cfg1",
+        "run_id": authority_run_id, "engine_claimed_run_id": "",
+        "dataset_version": "ds1", "configuration_hash": "cfg1",
         "code_commit": "abc", "engine_version": "eng1",
         "evaluation_version": "contract_v1", "split_hash": "split1",
         "evaluation_contract_sha256": "a" * 64,
@@ -37,7 +39,8 @@ def _fixture(tmp_path):
     c.record_run(run)
     m = EvidenceManifest(
         evidence_id="ev1", decision_id="dec1", question_id="q1",
-        hypothesis_id="h1", theory_id="t1", experiment_id="exp1", run_id="run1",
+        hypothesis_id="h1", theory_id="t1", experiment_id=authority_run_id,
+        run_id=authority_run_id,
         raw_data_path=raw_path, raw_data_hash=raw_hash,
         dataset_id="ds", dataset_version="ds1", split_hash="split1",
         configuration_hash="cfg1", code_commit="abc", engine_version="eng1",
@@ -100,7 +103,8 @@ class TestEvidenceChain:
 
     def test_missing_run_record_fails(self, tmp_path):
         c, m = _fixture(tmp_path)
-        (tmp_path / "chain" / "runs" / "run1.json").unlink()
+        # recorder-issued run id, not a hardcoded engine id
+        (tmp_path / "chain" / "runs" / f"{m.run_id}.json").unlink()
         result = c.verify("ev1")
         assert not result.valid
         assert "run_record_missing" in result.failed_checks
