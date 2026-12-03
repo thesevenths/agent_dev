@@ -187,6 +187,12 @@ class HiddenScorer:
                              else Path(self._path).with_name(
                                  f"arr_hidden_queries_{self._nonce[:8]}.sqlite"))
         self._ledger = QueryLedger(self._ledger_path, signer=self._signer)
+        # P1-3: worker identity recorded in every started/terminal event.
+        self._worker_version = _sha({
+            "module": __name__,
+            "child_bundle_sha": _sha(_CHILD_BUNDLE),
+            "child_score_sha": _sha(_CHILD),
+        })[:16]
         if not self._ledger.verify_chain():
             raise ValueError("hidden query ledger tampered or corrupt; fail closed")
 
@@ -203,17 +209,18 @@ class HiddenScorer:
     def _register_query(
         self, generation: int, arm: str, task_id: str, seed: int,
         *, bundle_sha256: str = "", rubric_sha256: str = "",
-        status: str = "PENDING",
+        status: str = "",
     ) -> Any:
         """E: single transactional gate for BOTH scoring entry points."""
         if task_id and task_id not in self._task_ids:
             raise ValueError(f"unknown hidden task id: {task_id}")
-        return self._ledger.register(
+        # P1-3: reservation state is fixed by the state machine, never a
+        # caller-supplied string (no PENDING masquerading as completion).
+        return self._ledger.reserve(
             campaign_id=self._campaign_id,
             hidden_set_sha256=self._sha,
             generation=generation, arm=arm, task_id=task_id, seed=seed,
-            bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256,
-            status=status)
+            bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256)
 
     def _signed(self, payload: dict[str, Any]) -> dict[str, Any]:
         """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature."""
@@ -244,6 +251,11 @@ class HiddenScorer:
         if generation != self._terminal:
             raise RuntimeError(
                 f"hidden set only scorable at generation {self._terminal}")
+        # P1-3/P0-2: no signing key -> fail closed, never score without a
+        # ledger-credentialed identity.
+        if self._signer is None:
+            return self._failed(
+                arm, seed, task_id, generation, "NO_SIGNING_KEY")
         # P1-5: same key space as score_bundle -- cross-interface duplicate
         # queries are now rejected.
         self._register_query(
@@ -331,6 +343,50 @@ class HiddenScorer:
         self._register_query(
             generation, arm, task_id, seed,
             bundle_sha256=bundle_sha, rubric_sha256="", status="PENDING")
+        try:
+            self._ledger.worker_started(
+                campaign_id=self._campaign_id,
+                hidden_set_sha256=self._sha, generation=generation, arm=arm,
+                task_id=task_id, seed=seed, worker_version=self._worker_version)
+        except Exception:
+            # Worker could not start: record a terminal failure so no query
+            # is left dangling in QUERY_RESERVED.
+            try:
+                self._ledger.finalize(
+                    campaign_id=self._campaign_id,
+                    hidden_set_sha256=self._sha, generation=generation,
+                    arm=arm, task_id=task_id, seed=seed,
+                    bundle_sha256=bundle_sha, rubric_sha256="",
+                    result_sha256=_sha({"reason": "WORKER_START_LEDGER_FAILED"}),
+                    worker_version=self._worker_version, result_signature="",
+                    score_status="SCORING_FAILED", signed=False)
+            except Exception:
+                pass
+            return self._failed(
+                arm, seed, task_id, generation, "WORKER_START_LEDGER_FAILED")
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            """P1-3: append terminal result + SIGNED_RESULT_PERSISTED events."""
+            try:
+                self._ledger.finalize(
+                    campaign_id=self._campaign_id,
+                    hidden_set_sha256=self._sha, generation=generation,
+                    arm=arm, task_id=task_id, seed=seed,
+                    bundle_sha256=bundle_sha,
+                    rubric_sha256=str(result.get("rubric_sha256") or ""),
+                    result_sha256=_sha(result),
+                    worker_version=self._worker_version,
+                    result_signature=str(result.get("signature") or ""),
+                    score_status=(result.get("status") if result.get("status")
+                                  in ("SCORED", "INCONCLUSIVE", "SCORING_FAILED")
+                                  else "SCORING_FAILED"),
+                    signed=(result.get("signature_status") == "SIGNED"))
+            except Exception as exc:
+                # Ledger finalization failure => result is NOT usable.
+                result["usable"] = False
+                result["ledger_error"] = str(exc)[:200]
+            return result
+
         # C: the parent NEVER reads cases; the isolated worker reads the sealed
         # cases file and returns only the literal result fields.
         payload_path = Path(self._path).with_name(
@@ -358,21 +414,21 @@ class HiddenScorer:
         finally:
             payload_path.unlink(missing_ok=True)
         if out.get("status") == "SCORING_FAILED":
-            return self._failed(
-                arm, seed, task_id, generation, out.get("reason", "worker failed"))
+            return finish(self._failed(
+                arm, seed, task_id, generation, out.get("reason", "worker failed")))
         # D: worker returns task/rubric/bundle identity; verify they match.
         if out.get("task_id") != task_id:
-            return self._failed(
-                arm, seed, task_id, generation, "worker task_id mismatch")
+            return finish(self._failed(
+                arm, seed, task_id, generation, "worker task_id mismatch"))
         n = int(out["n"])
         if n <= 0:
-            return self._failed(
-                arm, seed, task_id, generation, "NO_SCORABLE_ITEMS")
+            return finish(self._failed(
+                arm, seed, task_id, generation, "NO_SCORABLE_ITEMS"))
         rubric_sha = str(out.get("rubric_sha256", ""))
         if not rubric_sha:
-            return self._failed(
-                arm, seed, task_id, generation, "EMPTY_RUBRIC_SHA")
-        return self._signed({
+            return finish(self._failed(
+                arm, seed, task_id, generation, "EMPTY_RUBRIC_SHA"))
+        return finish(self._signed({
             "score": float(out["score"]), "n": n,
             "status": "SCORED", "arm": arm, "seed": seed,
             "task_id": task_id, "generation": generation,
@@ -382,7 +438,7 @@ class HiddenScorer:
             "bundle_sha256": out["bundle_sha256"],
             "rubric_sha256": rubric_sha,
             "usable": True,
-        })
+        }))
 
     def cleanup(self) -> None:
         Path(self._path).unlink(missing_ok=True)

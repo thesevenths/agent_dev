@@ -1,14 +1,22 @@
-"""C/E: transactional hidden-query registry (SQLite, cross-process atomic).
+"""P1-3: append-only event audit for hidden scoring queries.
 
-A JSONL + in-memory set cannot give exactly-once semantics across processes.
-SQLite UNIQUE + BEGIN IMMEDIATE does. The recorded query is hash-chained and
-HMAC-signed; deleting/altering the ledger fails closed.
+State machine (append-only events, never in-place status mutation):
+
+    QUERY_RESERVED -> WORKER_STARTED -> SCORED | INCONCLUSIVE | SCORING_FAILED
+                                     -> SIGNED_RESULT_PERSISTED  (terminal)
+
+A query key is unique (cross-process atomic reservation). Every event is
+hash-chained and HMAC-signed. A terminal result carries the full credential
+(result_sha, rubric_sha, worker version, result signature). Verification
+checks ALL events, signatures, chain head and row counts; deleting or
+altering any event (including the tail or meta) fails closed.
+
+Unsigned mode is NOT allowed: without a signer, no query can be reserved.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -21,8 +29,21 @@ def _sha(obj: Any) -> str:
         obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+QUERY_RESERVED = "QUERY_RESERVED"
+WORKER_STARTED = "WORKER_STARTED"
+SCORED = "SCORED"
+INCONCLUSIVE = "INCONCLUSIVE"
+SCORING_FAILED = "SCORING_FAILED"
+SIGNED_RESULT_PERSISTED = "SIGNED_RESULT_PERSISTED"
+TERMINAL_STATES = (SCORED, INCONCLUSIVE, SCORING_FAILED, SIGNED_RESULT_PERSISTED)
+VALID_STATES = (QUERY_RESERVED, WORKER_STARTED, SCORED, INCONCLUSIVE,
+                SCORING_FAILED, SIGNED_RESULT_PERSISTED)
+
+
 @dataclass(frozen=True)
-class QueryRecord:
+class LedgerEvent:
+    seq: int
+    state: str
     campaign_id: str
     hidden_set_sha256: str
     generation: int
@@ -31,9 +52,13 @@ class QueryRecord:
     seed: int
     bundle_sha256: str
     rubric_sha256: str
-    status: str
+    result_sha256: str
+    worker_version: str
+    result_signature: str
     timestamp: str
-    record_sha256: str = ""
+    detail: str
+    event_sha256: str = ""
+    prev_sha256: str = ""
     signature: str = ""
 
     def key(self) -> tuple[str, str, int, str, str, int]:
@@ -41,14 +66,18 @@ class QueryRecord:
                 self.arm, self.task_id, self.seed)
 
     def payload(self) -> dict[str, Any]:
-        return {"campaign_id": self.campaign_id,
+        return {"seq": self.seq, "state": self.state,
+                "campaign_id": self.campaign_id,
                 "hidden_set_sha256": self.hidden_set_sha256,
                 "generation": self.generation, "arm": self.arm,
                 "task_id": self.task_id, "seed": self.seed,
                 "bundle_sha256": self.bundle_sha256,
-                "rubric_sha256": self.rubric_sha256, "status": self.status,
-                "timestamp": self.timestamp,
-                "record_sha256": self.record_sha256}
+                "rubric_sha256": self.rubric_sha256,
+                "result_sha256": self.result_sha256,
+                "worker_version": self.worker_version,
+                "result_signature": self.result_signature,
+                "timestamp": self.timestamp, "detail": self.detail,
+                "prev_sha256": self.prev_sha256}
 
 
 class QueryLedger:
@@ -69,92 +98,234 @@ class QueryLedger:
                 campaign_id TEXT NOT NULL, hidden_set_sha256 TEXT NOT NULL,
                 generation INTEGER NOT NULL, arm TEXT NOT NULL,
                 task_id TEXT NOT NULL, seed INTEGER NOT NULL,
-                bundle_sha256 TEXT NOT NULL, rubric_sha256 TEXT NOT NULL,
-                status TEXT NOT NULL, timestamp TEXT NOT NULL,
-                record_sha256 TEXT NOT NULL, signature TEXT NOT NULL,
-                prev_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
                 UNIQUE(campaign_id, hidden_set_sha256, generation, arm,
                        task_id, seed))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                state TEXT NOT NULL,
+                campaign_id TEXT NOT NULL, hidden_set_sha256 TEXT NOT NULL,
+                generation INTEGER NOT NULL, arm TEXT NOT NULL,
+                task_id TEXT NOT NULL, seed INTEGER NOT NULL,
+                bundle_sha256 TEXT NOT NULL, rubric_sha256 TEXT NOT NULL,
+                result_sha256 TEXT NOT NULL, worker_version TEXT NOT NULL,
+                result_signature TEXT NOT NULL, timestamp TEXT NOT NULL,
+                detail TEXT NOT NULL, event_sha256 TEXT NOT NULL,
+                prev_sha256 TEXT NOT NULL, signature TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS meta (
                 k TEXT PRIMARY KEY, v TEXT NOT NULL)""")
 
+    def _require_signer(self) -> None:
+        if self.signer is None:
+            raise RuntimeError("hidden query ledger requires a signing key (fail-closed)")
+
     def last_sha(self, conn: sqlite3.Connection) -> str:
         row = conn.execute(
-            "SELECT record_sha256 FROM queries ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
+            "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         return row[0] if row else ""
 
-    def register(
+    def _append_event(
+        self, conn: sqlite3.Connection, *, state: str,
+        campaign_id: str, hidden_set_sha256: str, generation: int, arm: str,
+        task_id: str, seed: int, bundle_sha256: str = "",
+        rubric_sha256: str = "", result_sha256: str = "",
+        worker_version: str = "", result_signature: str = "",
+        detail: str = "",
+    ) -> LedgerEvent:
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid ledger state {state!r}")
+        prev = self.last_sha(conn)
+        seq = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]) + 1
+        ev = LedgerEvent(
+            seq=seq, state=state, campaign_id=campaign_id,
+            hidden_set_sha256=hidden_set_sha256, generation=int(generation),
+            arm=str(arm), task_id=str(task_id), seed=int(seed),
+            bundle_sha256=str(bundle_sha256), rubric_sha256=str(rubric_sha256),
+            result_sha256=str(result_sha256),
+            worker_version=str(worker_version),
+            result_signature=str(result_signature),
+            timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            detail=str(detail))
+        # Set prev FIRST, then hash/sign the payload with the real prev value.
+        object.__setattr__(ev, "prev_sha256", prev)
+        digest = _sha(ev.payload())
+        object.__setattr__(ev, "event_sha256", digest)
+        signature = self.signer.sign(ev.payload())  # signer required
+        object.__setattr__(ev, "signature", signature)
+        conn.execute(
+            """INSERT INTO events
+               (seq,state,campaign_id,hidden_set_sha256,generation,arm,task_id,
+                seed,bundle_sha256,rubric_sha256,result_sha256,worker_version,
+                result_signature,timestamp,detail,event_sha256,prev_sha256,
+                signature)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (ev.seq, ev.state, ev.campaign_id, ev.hidden_set_sha256,
+             ev.generation, ev.arm, ev.task_id, ev.seed, ev.bundle_sha256,
+             ev.rubric_sha256, ev.result_sha256, ev.worker_version,
+             ev.result_signature, ev.timestamp, ev.detail, ev.event_sha256,
+             ev.prev_sha256, ev.signature))
+        # meta tip/count: detect deleting the tail or altering meta.
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('event_count',?)",
+                     (str(seq),))
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('tip_sha',?)",
+                     (digest,))
+        return ev
+
+    def reserve(
         self, *, campaign_id: str, hidden_set_sha256: str, generation: int,
         arm: str, task_id: str, seed: int, bundle_sha256: str,
-        rubric_sha256: str, status: str,
-    ) -> QueryRecord:
-        """Atomically claim a query. Exactly ONE concurrent caller succeeds."""
+        rubric_sha256: str = "",
+    ) -> LedgerEvent:
+        """QUERY_RESERVED: atomically claim a query. Exactly one wins."""
+        self._require_signer()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            prev = self.last_sha(conn)
-            rec = QueryRecord(
-                campaign_id=campaign_id, hidden_set_sha256=hidden_set_sha256,
-                generation=int(generation), arm=str(arm), task_id=str(task_id),
-                seed=int(seed), bundle_sha256=str(bundle_sha256),
-                rubric_sha256=str(rubric_sha256), status=str(status),
-                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-            payload = rec.payload()
-            payload.pop("record_sha256", None)  # self-hash excluded
-            payload["prev_sha256"] = prev
-            digest = _sha(payload)
-            object.__setattr__(rec, "record_sha256", digest)
-            signature = self.signer.sign(rec.payload()) if self.signer else ""
-            object.__setattr__(rec, "signature", signature)
             try:
                 conn.execute(
                     """INSERT INTO queries
-                       (campaign_id,hidden_set_sha256,generation,arm,task_id,seed,
-                        bundle_sha256,rubric_sha256,status,timestamp,
-                        record_sha256,signature,prev_sha256)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (*rec.key(), rec.bundle_sha256, rec.rubric_sha256,
-                     rec.status, rec.timestamp, rec.record_sha256,
-                     rec.signature, prev))
+                       (campaign_id,hidden_set_sha256,generation,arm,task_id,
+                        seed,created_at) VALUES (?,?,?,?,?,?,?)""",
+                    (campaign_id, hidden_set_sha256, int(generation), str(arm),
+                     str(task_id), int(seed),
+                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             except sqlite3.IntegrityError as exc:
                 raise RuntimeError(
-                    f"hidden query already consumed: {rec.key()}") from exc
-            # E: persist count + tip so deleting the LAST row is detectable.
+                    "hidden query already consumed: "
+                    f"{(campaign_id, hidden_set_sha256, generation, arm, task_id, seed)}"
+                ) from exc
+            ev = self._append_event(
+                conn, state=QUERY_RESERVED, campaign_id=campaign_id,
+                hidden_set_sha256=hidden_set_sha256, generation=generation,
+                arm=arm, task_id=task_id, seed=seed,
+                bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256,
+                detail="query reserved")
             conn.execute(
-                "INSERT OR REPLACE INTO meta(k,v) VALUES('row_count',?)",
+                "INSERT OR REPLACE INTO meta(k,v) VALUES('query_count',?)",
                 (str(conn.execute("SELECT COUNT(*) FROM queries").fetchone()[0]),))
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(k,v) VALUES('tip_sha',?)",
-                (digest,))
             conn.commit()
-        return rec
+        return ev
 
-    def verify_chain(self) -> bool:
-        """Full-disk verification: hash chain + signatures; tamper/delete fails."""
+    def worker_started(
+        self, *, campaign_id: str, hidden_set_sha256: str, generation: int,
+        arm: str, task_id: str, seed: int, worker_version: str,
+    ) -> LedgerEvent:
+        self._require_signer()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ev = self._append_event(
+                conn, state=WORKER_STARTED, campaign_id=campaign_id,
+                hidden_set_sha256=hidden_set_sha256, generation=generation,
+                arm=arm, task_id=task_id, seed=seed,
+                worker_version=worker_version, detail="worker started")
+            conn.commit()
+        return ev
+
+    def finalize(
+        self, *, campaign_id: str, hidden_set_sha256: str, generation: int,
+        arm: str, task_id: str, seed: int, bundle_sha256: str,
+        rubric_sha256: str, result_sha256: str, worker_version: str,
+        result_signature: str, score_status: str, signed: bool,
+    ) -> LedgerEvent:
+        """Append terminal result + SIGNED_RESULT_PERSISTED.
+
+        A terminal rubric_sha MUST be present; a result must be signed.
+        Unsigned results are recorded as INCONCLUSIVE and never as SCORED.
+        """
+        self._require_signer()
+        if score_status not in (SCORED, INCONCLUSIVE, SCORING_FAILED):
+            raise ValueError(f"invalid score_status {score_status!r}")
+        # A SCORED result must name its rubric. Failure/inconclusive results
+        # legitimately have no rubric, but are still recorded terminally.
+        if not rubric_sha256 and score_status == SCORED:
+            raise ValueError("SCORED result requires a non-empty rubric sha256 (fail-closed)")
+        if not signed and score_status == SCORED:
+            raise ValueError("unsigned result cannot be SCORED")
+        final_state = score_status if signed else INCONCLUSIVE
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ev1 = self._append_event(
+                conn, state=final_state, campaign_id=campaign_id,
+                hidden_set_sha256=hidden_set_sha256, generation=generation,
+                arm=arm, task_id=task_id, seed=seed,
+                bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256,
+                result_sha256=result_sha256, worker_version=worker_version,
+                result_signature=result_signature, detail="scoring terminal")
+            ev2 = self._append_event(
+                conn, state=SIGNED_RESULT_PERSISTED, campaign_id=campaign_id,
+                hidden_set_sha256=hidden_set_sha256, generation=generation,
+                arm=arm, task_id=task_id, seed=seed,
+                bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256,
+                result_sha256=result_sha256, worker_version=worker_version,
+                result_signature=result_signature, detail="result persisted")
+            conn.commit()
+        return ev2
+
+    def events_for(
+        self, *, campaign_id: str, hidden_set_sha256: str, generation: int,
+        arm: str, task_id: str, seed: int,
+    ) -> list[LedgerEvent]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM queries ORDER BY rowid").fetchall()
+                """SELECT * FROM events WHERE campaign_id=? AND
+                   hidden_set_sha256=? AND generation=? AND arm=? AND
+                   task_id=? AND seed=? ORDER BY seq""",
+                (campaign_id, hidden_set_sha256, int(generation), str(arm),
+                 str(task_id), int(seed))).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _row_to_event(r: sqlite3.Row) -> LedgerEvent:
+        return LedgerEvent(
+            seq=r[0], state=r[1], campaign_id=r[2], hidden_set_sha256=r[3],
+            generation=r[4], arm=r[5], task_id=r[6], seed=r[7],
+            bundle_sha256=r[8], rubric_sha256=r[9], result_sha256=r[10],
+            worker_version=r[11], result_signature=r[12], timestamp=r[13],
+            detail=r[14], event_sha256=r[15], prev_sha256=r[16],
+            signature=r[17])
+
+    def verify_chain(self) -> bool:
+        """Verify ALL events, signatures, chain head and counts."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM events ORDER BY seq").fetchall()
             meta = {r[0]: r[1] for r in conn.execute("SELECT k,v FROM meta")}
-        if rows and meta.get("row_count") != str(len(rows)):
-            return False  # a row was deleted (including the tip)
+            query_count = conn.execute("SELECT COUNT(*) FROM queries").fetchone()[0]
+        if rows and meta.get("event_count") != str(len(rows)):
+            return False
+        if rows and meta.get("query_count", "") and \
+                meta.get("query_count") != str(query_count):
+            return False
         prev = ""
-        for r in rows:
-            payload = {"campaign_id": r[0], "hidden_set_sha256": r[1],
-                       "generation": r[2], "arm": r[3], "task_id": r[4],
-                       "seed": r[5], "bundle_sha256": r[6],
-                       "rubric_sha256": r[7], "status": r[8],
-                       "timestamp": r[9], "prev_sha256": r[12]}
-            if r[12] != prev or _sha(payload) != r[10]:
+        for i, r in enumerate(rows, start=1):
+            ev = self._row_to_event(r)
+            if ev.seq != i or ev.prev_sha256 != prev:
                 return False
-            if self.signer:
-                rec = QueryRecord(
-                    campaign_id=r[0], hidden_set_sha256=r[1],
-                    generation=r[2], arm=r[3], task_id=r[4], seed=r[5],
-                    bundle_sha256=r[6], rubric_sha256=r[7], status=r[8],
-                    timestamp=r[9], record_sha256=r[10], signature=r[11])
-                if not self.signer.verify(rec.payload(), r[11]):
-                    return False
-            prev = r[10]
+            payload = ev.payload()
+            payload.pop("prev_sha256", None)
+            payload.pop("event_sha256", None)
+            obj = {"seq": ev.seq, "state": ev.state,
+                   "campaign_id": ev.campaign_id,
+                   "hidden_set_sha256": ev.hidden_set_sha256,
+                   "generation": ev.generation, "arm": ev.arm,
+                   "task_id": ev.task_id, "seed": ev.seed,
+                   "bundle_sha256": ev.bundle_sha256,
+                   "rubric_sha256": ev.rubric_sha256,
+                   "result_sha256": ev.result_sha256,
+                   "worker_version": ev.worker_version,
+                   "result_signature": ev.result_signature,
+                   "timestamp": ev.timestamp, "detail": ev.detail,
+                   "prev_sha256": ev.prev_sha256}
+            if _sha(obj) != ev.event_sha256:
+                return False
+            if self.signer is None or \
+                    not self.signer.verify(ev.payload(), ev.signature):
+                return False
+            prev = ev.event_sha256
         if meta.get("tip_sha", "") != prev:
             return False
         return True
+
+    # Backward-compatible alias used by older callers/tests. The legacy
+    # `status` argument is ignored: reservation state is fixed by the FSM.
+    def register(self, **kwargs: Any) -> LedgerEvent:
+        kwargs.pop("status", None)
+        return self.reserve(**kwargs)

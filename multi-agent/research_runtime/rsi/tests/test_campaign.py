@@ -5,6 +5,17 @@ import json
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _default_hidden_key(monkeypatch):
+    """P1-3: the ledger requires a signing key; default tests use a test key.
+
+    Tests that specifically exercise the no-key fail-closed path override this
+    with monkeypatch.delenv inside the test body.
+    """
+    monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
+
+
 from research_runtime.rsi import (
     ARM_NAMES,
     CampaignConfig,
@@ -783,13 +794,17 @@ class TestCDEIsolationLedgerTasks:
         from pathlib import Path as _Path
         Path = _Path
         from research_runtime.rsi.query_ledger import QueryLedger
+        from research_runtime.memory import ReceiptSigner
         ledger = tmp_path / "race.sqlite"
-        QueryLedger(ledger)  # pre-create schema so processes only race on INSERT
+        ts = ReceiptSigner(b"test-hidden-key-0123456789abcdef")
+        QueryLedger(ledger, signer=ts)  # pre-create schema
         script = textwrap.dedent(f"""
             import sys
             sys.path.insert(0, r'{Path.cwd().as_posix()}')
             from research_runtime.rsi.query_ledger import QueryLedger
-            l = QueryLedger(r'{ledger.as_posix()}')
+            from research_runtime.memory import ReceiptSigner
+            l = QueryLedger(r'{ledger.as_posix()}',
+                            signer=ReceiptSigner(b'test-hidden-key-0123456789abcdef'))
             try:
                 l.register(campaign_id='c', hidden_set_sha256='h', generation=1,
                            arm='A', task_id='t', seed=1, bundle_sha256='b',
@@ -802,20 +817,23 @@ class TestCDEIsolationLedgerTasks:
                  stdout=subprocess.PIPE, text=True) for _ in range(2)]
         results = sorted(p.communicate()[0].strip() for p in procs)
         assert results == ["CONSUMED", "OK"]
-        assert QueryLedger(ledger).verify_chain()
+        assert QueryLedger(ledger, signer=ts).verify_chain()
 
     def test_tampered_ledger_fails_closed(self, tmp_path):
         import sqlite3
         from research_runtime.rsi.query_ledger import QueryLedger
+        from research_runtime.memory import ReceiptSigner
         ledger = tmp_path / "t.sqlite"
-        l = QueryLedger(ledger)
+        ts = ReceiptSigner(b"test-hidden-key-0123456789abcdef")
+        l = QueryLedger(ledger, signer=ts)
         l.register(campaign_id="c", hidden_set_sha256="h", generation=1,
                    arm="A", task_id="t", seed=1, bundle_sha256="b",
                    rubric_sha256="r", status="PENDING")
         conn = sqlite3.connect(ledger)
-        conn.execute("UPDATE queries SET status='SCORED'")
+        # tamper an event's state in the append-only chain
+        conn.execute("UPDATE events SET state='SCORED' WHERE seq=1")
         conn.commit()
-        assert not QueryLedger(ledger).verify_chain()
+        assert not QueryLedger(ledger, signer=ts).verify_chain()
 
     def test_h1_bundle_cannot_get_h2_rubric(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "iso-hidden-key-0123456789")
@@ -1004,3 +1022,115 @@ class TestP0HiddenFailClosed:
         assert out["score"] is not None and out["usable"] is True
         assert out["signature_status"] == "SIGNED"
         s.cleanup()
+
+
+class TestP1LedgerEventStateMachine:
+    """P1-3: append-only event FSM; PENDING never counts as done."""
+    def _ledger(self, tmp_path):
+        from research_runtime.rsi.query_ledger import QueryLedger
+        from research_runtime.memory import ReceiptSigner
+        return QueryLedger(
+            tmp_path / "fsm.sqlite",
+            signer=ReceiptSigner(b"test-hidden-key-0123456789abcdef"))
+
+    def _reserve(self, l):
+        return l.reserve(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id="t", seed=1,
+                         bundle_sha256="b")
+
+    def test_full_event_sequence(self, tmp_path):
+        from research_runtime.rsi.query_ledger import (
+            QUERY_RESERVED, WORKER_STARTED, SCORED, SIGNED_RESULT_PERSISTED)
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        l.worker_started(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id="t", seed=1,
+                         worker_version="v1")
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res", worker_version="v1",
+                   result_signature="sig", score_status=SCORED, signed=True)
+        states = [e.state for e in l.events_for(
+            campaign_id="c", hidden_set_sha256="h", generation=1,
+            arm="A", task_id="t", seed=1)]
+        assert states == [QUERY_RESERVED, WORKER_STARTED, SCORED,
+                          SIGNED_RESULT_PERSISTED]
+        assert l.verify_chain()
+
+    def test_pending_reservation_not_terminal(self, tmp_path):
+        from research_runtime.rsi.query_ledger import QUERY_RESERVED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        states = [e.state for e in l.events_for(
+            campaign_id="c", hidden_set_sha256="h", generation=1,
+            arm="A", task_id="t", seed=1)]
+        assert states == [QUERY_RESERVED]  # no terminal event
+
+    def test_delete_middle_event_fails(self, tmp_path):
+        import sqlite3
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        l.worker_started(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id="t", seed=1,
+                         worker_version="v")
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res", worker_version="v",
+                   result_signature="s", score_status=SCORED, signed=True)
+        conn = sqlite3.connect(tmp_path / "fsm.sqlite")
+        conn.execute("DELETE FROM events WHERE seq=2")
+        conn.commit()
+        assert not l.verify_chain()
+
+    def test_delete_tail_event_fails(self, tmp_path):
+        import sqlite3
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res", worker_version="v",
+                   result_signature="s", score_status=SCORED, signed=True)
+        conn = sqlite3.connect(tmp_path / "fsm.sqlite")
+        conn.execute("DELETE FROM events WHERE seq=(SELECT MAX(seq) FROM events)")
+        conn.commit()
+        assert not l.verify_chain()
+
+    def test_meta_tamper_fails(self, tmp_path):
+        import sqlite3
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res", worker_version="v",
+                   result_signature="s", score_status=SCORED, signed=True)
+        conn = sqlite3.connect(tmp_path / "fsm.sqlite")
+        conn.execute("UPDATE meta SET v='999' WHERE k='event_count'")
+        conn.commit()
+        assert not l.verify_chain()
+
+    def test_scored_requires_nonempty_rubric(self, tmp_path):
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        with pytest.raises(ValueError, match="rubric"):
+            l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                       arm="A", task_id="t", seed=1, bundle_sha256="b",
+                       rubric_sha256="", result_sha256="res", worker_version="v",
+                       result_signature="s", score_status=SCORED, signed=True)
+
+    def test_unsigned_scored_rejected(self, tmp_path):
+        from research_runtime.rsi.query_ledger import SCORED, INCONCLUSIVE
+        l = self._ledger(tmp_path)
+        with pytest.raises(ValueError, match="unsigned"):
+            l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                       arm="A", task_id="t", seed=1, bundle_sha256="b",
+                       rubric_sha256="r", result_sha256="res", worker_version="v",
+                       result_signature="", score_status=SCORED, signed=False)
+
+    def test_no_signer_cannot_reserve(self, tmp_path):
+        from research_runtime.rsi.query_ledger import QueryLedger
+        l = QueryLedger(tmp_path / "nosign.sqlite")
+        with pytest.raises(RuntimeError, match="signing key"):
+            self._reserve(l)
