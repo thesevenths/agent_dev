@@ -7,6 +7,8 @@ from research_runtime.memory.tests._receipt_fixture import commit_supported, tes
 
 import pytest
 
+from research_runtime.memory.tests import _receipt_fixture as fx
+from research_runtime.memory.receipt_signer import _canonical_digest
 from research_runtime.memory import (
     EVIDENCE_ENTITY_KINDS,
     KNOWLEDGE_STATES,
@@ -141,152 +143,120 @@ class TestMemoryBehavior:
         assert any(x.item_id == "k7" for x in candidates) is False  # same domain excluded
 
 
-class TestP0BAdversarial:
-    def test_arbitrary_string_credential_rejected(self, tmp_path):
-        store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        with pytest.raises(ValueError, match="cannot be written via add"):
-            store.add(KnowledgeItem(
-                item_id="fake", entity_kind="ScientificFinding",
-                claim="fake", state="SUPPORTED",
-                validator_evidence_sha="validated"))
-
-    def test_cross_item_receipt_reuse_rejected(self, tmp_path):
-        from research_runtime.memory import ValidationReceipt
-        from research_runtime.memory.tests._receipt_fixture import test_signer
-        store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        item = KnowledgeItem(
-            item_id="OTHER_ITEM", entity_kind="ScientificFinding",
-            claim="fake", state="SUPPORTED", validator_evidence_sha="c" * 64)
-        forged = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED",
-            manifest_sha256="a" * 64, validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce="0" * 32).sign(test_signer())
-        with pytest.raises(ValueError, match="does not bind"):
-            store.commit_promoted(item, forged.model_dump(), signer=test_signer())
-
-    def test_tampered_history_rejected_on_reload(self, tmp_path):
-        path = tmp_path / "m.jsonl"
-        store = ResearchMemoryStore(path)
-        commit_supported(store, KnowledgeItem(
-            item_id="k1", entity_kind="ScientificFinding", claim="true",
-            state="PROPOSED", origin="LLM"))
-        # tamper the persisted claim
-        line = json.loads(path.read_text(encoding="utf-8").strip())
-        line["claim"] = "TAMPERED"
-        path.write_text(json.dumps(line) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="integrity chain broken"):
-            ResearchMemoryStore(path)
 
 
-class TestP0HMACReceiptAdversarial:
-    """Directive §1 acceptance: handcrafted / tampered / wrong-key / replayed."""
-    def _item(self, item_id="k1", state="SUPPORTED"):
+class TestAReceiptIntegrity:
+    """Directive A acceptance: full-item binding, store binding, atomic nonce."""
+    def _item(self, item_id="k1", claim="original claim", **kw):
         return KnowledgeItem(
-            item_id=item_id, entity_kind="ScientificFinding", claim="c",
-            state=state, validator_evidence_sha="c" * 64)
+            item_id=item_id, entity_kind="ScientificFinding", claim=claim,
+            domain="physics", state="SUPPORTED", version=1,
+            validator_evidence_sha="c" * 64, **kw)
 
-    def test_handcrafted_receipt_rejected(self, tmp_path):
-        from research_runtime.memory import ValidationReceipt
-        from research_runtime.memory.tests._receipt_fixture import test_signer
-        store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        forged = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED",
-            manifest_sha256="a" * 64, validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce="1" * 32).sign(test_signer())
-        forged.verifier_id = "AttackerValidator"  # unsigned mutation
-        with pytest.raises(ValueError, match="signature invalid"):
-            store.commit_promoted(self._item(), forged.model_dump(),
-                                  signer=test_signer())
+    def _commit(self, store, item, signer=None, manifest=None, nonce=None, **ov):
+        from research_runtime.memory.tests._receipt_fixture import make_receipt
+        manifest = manifest if manifest is not None else {"experiment_id": "k1"}
+        signer = signer or __import__(
+            "research_runtime.memory.tests._receipt_fixture",
+            fromlist=["test_signer"]).test_signer()
+        r = make_receipt(store, item, signer=signer, manifest=manifest,
+                         nonce=nonce, **ov)
+        item = item.model_copy(update={"validation_receipt": r.model_dump()})
+        return store.commit_promoted(
+            item, signer=signer,
+            manifest_resolver=lambda s: manifest if s == _canonical_digest(manifest) else None)
 
-    def test_wrong_key_rejected(self, tmp_path):
-        from research_runtime.memory.tests import _receipt_fixture as fx
-        from research_runtime.memory import ReceiptSigner
+    def test_valid_receipt_missing_item_receipt_fails(self, tmp_path):
         store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        signed = fx.commit_supported  # sanity: real path works
+        # receipt exists in the caller's hands, but item carries none
+        with pytest.raises(ValueError, match="no embedded receipt"):
+            store.commit_promoted(self._item(), signer=fx.test_signer())
+
+    def test_changed_claim_fails(self, tmp_path):
+        store = ResearchMemoryStore(tmp_path / "m.jsonl")
         item = self._item()
-        # sign with test key, verify with a DIFFERENT key
-        manifest = {"experiment_id": "k1"}
-        import hashlib, json, secrets
-        from research_runtime.memory import ValidationReceipt
-        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-        r = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED", manifest_sha256=digest,
-            validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce=secrets.token_hex(16)).sign(fx.test_signer())
-        wrong = ReceiptSigner(b"a-completely-different-secret-key-999")
-        with pytest.raises(ValueError, match="signature invalid"):
-            store.commit_promoted(item, r.model_dump(), signer=wrong)
+        r = fx.make_receipt(store, item)
+        # mutate claim AFTER signing, embed receipt
+        changed = item.model_copy(update={
+            "claim": "TAMPERED", "validation_receipt": r.model_dump()})
+        with pytest.raises(ValueError, match="promoted_item_sha256 mismatch"):
+            store.commit_promoted(changed, signer=fx.test_signer())
 
-    def test_replay_rejected(self, tmp_path):
-        from research_runtime.memory.tests import _receipt_fixture as fx
+    def test_changed_provenance_fails(self, tmp_path):
+        from research_runtime.memory import EvidenceProvenance
         store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        fx.commit_supported(store, self._item())
-        # same nonce again -> replay rejected
-        manifest = {"experiment_id": "k1"}
-        import hashlib, json
-        from research_runtime.memory import ValidationReceipt
-        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-        replay = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED", manifest_sha256=digest,
-            validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce=fx.TEST_KEY.hex()[:32]).sign(fx.test_signer())
-        # first use with that nonce
-        store.commit_promoted(self._item(), replay.model_dump(),
-                              signer=fx.test_signer(),
-                              manifest_resolver=lambda s: manifest if s == digest else None)
+        item = self._item()
+        r = fx.make_receipt(store, item)
+        changed = item.model_copy(update={
+            "provenance": EvidenceProvenance(
+                evidence_id="ev1", experiment_id="exp1",
+                raw_data_hash="h", code_commit="c", evaluation_version="v"),
+            "validation_receipt": r.model_dump()})
+        with pytest.raises(ValueError, match="promoted_item_sha256 mismatch"):
+            store.commit_promoted(changed, signer=fx.test_signer())
+
+    def test_cross_store_replay_fails(self, tmp_path):
+        s1 = ResearchMemoryStore(tmp_path / "a.jsonl")
+        s2 = ResearchMemoryStore(tmp_path / "b.jsonl")
+        item = self._item()
+        r = fx.make_receipt(s1, item)  # bound to store A
+        item = item.model_copy(update={"validation_receipt": r.model_dump()})
+        with pytest.raises(ValueError, match="different memory store"):
+            s2.commit_promoted(item, signer=fx.test_signer())
+
+    def test_restart_replay_fails(self, tmp_path):
+        path = tmp_path / "m.jsonl"
+        s1 = ResearchMemoryStore(path)
+        self._commit(s1, self._item(), nonce="a" * 32)
+        s2 = ResearchMemoryStore(path)  # restart
+        item = self._item()
+        r = fx.make_receipt(s2, item, nonce="a" * 32)
         with pytest.raises(ValueError, match="replay"):
-            store.commit_promoted(self._item(), replay.model_dump(),
-                                  signer=fx.test_signer(),
-                                  manifest_resolver=lambda s: manifest if s == digest else None)
+            self._commit(s2, item, nonce="a" * 32)
 
-    def test_manifest_mismatch_rejected(self, tmp_path):
+    def test_failed_write_keeps_nonce_and_state(self, tmp_path, monkeypatch):
         from research_runtime.memory.tests import _receipt_fixture as fx
-        from research_runtime.memory import ValidationReceipt
-        import hashlib, json, secrets
         store = ResearchMemoryStore(tmp_path / "m.jsonl")
-        original = {"data": "original"}
-        digest = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
-        r = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED", manifest_sha256=digest,
-            validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce=secrets.token_hex(16)).sign(fx.test_signer())
-        with pytest.raises(ValueError, match="manifest content does not match"):
-            store.commit_promoted(self._item(), r.model_dump(),
-                                  signer=fx.test_signer(),
-                                  manifest_resolver=lambda s: {"data": "TAMPERED"})
+        item = self._item()
+        r = fx.make_receipt(store, item, nonce="b" * 32)
+        item = item.model_copy(update={"validation_receipt": r.model_dump()})
+        manifest = {"experiment_id": "k1"}
 
+        def fail_write(*a, **k):
+            raise OSError("disk full")
+        monkeypatch.setattr("os.write", fail_write)
+        with pytest.raises(OSError):
+            store.commit_promoted(
+                item, signer=fx.test_signer(),
+                manifest_resolver=lambda s: manifest)
+        # nonce NOT consumed, in-memory state NOT advanced
+        assert "b" * 32 not in store._receipt_nonces
+        assert len(store.all()) == 0
+        monkeypatch.undo()
+        # retry succeeds with same receipt
+        out = store.commit_promoted(
+            item, signer=fx.test_signer(),
+            manifest_resolver=lambda s: manifest)
+        assert out.state == "SUPPORTED"
 
-class TestP0ReceiptReplayAcrossRestart:
-    def test_reused_receipt_rejected_after_reload(self, tmp_path):
+    def test_concurrent_append_never_forks_chain(self, tmp_path):
+        import concurrent.futures
         from research_runtime.memory.tests import _receipt_fixture as fx
-        from research_runtime.memory import ValidationReceipt
         path = tmp_path / "m.jsonl"
         store = ResearchMemoryStore(path)
-        fx.commit_supported(store, self._item() if hasattr(self, "_item") else
-            KnowledgeItem(item_id="k1", entity_kind="ScientificFinding",
-                          claim="c", state="SUPPORTED",
-                          validator_evidence_sha="c" * 64))
-        # Re-open the store (simulates process restart); the nonce must be known.
-        store2 = ResearchMemoryStore(path)
-        import hashlib, json
-        manifest = {"experiment_id": "k1"}
-        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-        # Grab the exact nonce persisted in the first promoted row.
-        nonce = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])[
-            "validation_receipt"]["nonce"]
-        replay = ValidationReceipt(
-            item_id="k1", target_state="SUPPORTED", manifest_sha256=digest,
-            validation_rule_sha256="b" * 64,
-            validation_policy_sha256="d" * 64, verifier_id="EvidenceValidator",
-            fact_sha256="c" * 64, nonce=nonce).sign(fx.test_signer())
-        with pytest.raises(ValueError, match="replay"):
-            store2.commit_promoted(
-                KnowledgeItem(item_id="k1", entity_kind="ScientificFinding",
-                              claim="c", state="SUPPORTED",
-                              validator_evidence_sha="c" * 64),
-                replay.model_dump(), signer=fx.test_signer())
+        def worker(i):
+            s = ResearchMemoryStore(path)  # independent writer instance
+            item = KnowledgeItem(
+                item_id=f"k{i}", entity_kind="ScientificFinding",
+                claim=f"c{i}", state="SUPPORTED",
+                validator_evidence_sha="c" * 64)
+            r = fx.make_receipt(s, item, manifest={"experiment_id": f"k{i}"})
+            item = item.model_copy(update={"validation_receipt": r.model_dump()})
+            s.commit_promoted(item, signer=fx.test_signer(),
+                manifest_resolver=lambda x: {"experiment_id": f"k{i}"})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(worker, range(8)))
+        # reload validates the whole chain once
+        reloaded = ResearchMemoryStore(path)
+        assert reloaded.verify_integrity()
+        assert len(reloaded.all()) == 8

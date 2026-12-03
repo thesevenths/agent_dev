@@ -112,12 +112,32 @@ class ValidationReceipt(BaseModel):
     validation_policy_sha256: str
     verifier_id: str
     fact_sha256: str
+    promoted_item_sha256: str  # binds the COMPLETE promoted item payload
+    store_id: str  # binds the memory store; blocks cross-store replay
     nonce: str  # unique, prevents replay
     created_at: str = ""
     signature: str = ""  # HMAC-SHA256 over all other fields
 
+    @staticmethod
+    def item_payload(item: Any) -> dict[str, Any]:
+        """A.3: exact fields bound by the receipt. No free-form/volatile data."""
+        return {
+            "item_id": item.item_id,
+            "target_state": item.state,
+            "claim": item.claim,
+            "entity_kind": item.entity_kind,
+            "provenance": (item.provenance.model_dump(mode="json")
+                           if item.provenance is not None else None),
+            "applicability": list(item.applicability or ()),
+            "counterevidence": list(item.counterevidence or ()),
+            "version": item.version,
+            "domain": item.domain,
+            "objective_id": item.domain,  # objective/domain namespace
+        }
+
     @field_validator("manifest_sha256", "validation_rule_sha256",
-                     "validation_policy_sha256", "fact_sha256")
+                     "validation_policy_sha256", "fact_sha256",
+                     "promoted_item_sha256")
     @classmethod
     def _is_sha256(cls, v: str) -> str:
         if not re.fullmatch(r"[0-9a-f]{64}", v or ""):
@@ -325,6 +345,24 @@ class EvidenceMemory:
                 "artifact_verifier_required": True,
                 "signature": "HMAC-SHA256",
             }, sort_keys=True).encode()).hexdigest()
+        # A.2/A.3/A.4: build the EXACT promoted item first, then sign a hash
+        # of its complete payload (claim/kind/provenance/applicability/
+        # counterevidence/version/domain) and the store identity.
+        promoted = current.model_copy(update={
+            "version": current.version + 1,
+            "state": target_state,
+            "parent_id": item_id,
+            "provenance": prov,
+            "validator_evidence_sha": result.fact_sha256,
+            # REPLICATED must support cross-domain transfer (>=0.6).
+            "confidence": (0.9 if target_state == "REPLICATED"
+                           else 0.7 if target_state == "SUPPORTED"
+                           else min(1.0, current.confidence + 0.1)),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "note": json.dumps(
+                audit_note, ensure_ascii=False, sort_keys=True)[:2000],
+        })
+        from .receipt_signer import _canonical_digest
         receipt = ValidationReceipt(
             item_id=item_id, target_state=target_state,
             manifest_sha256=manifest_sha256,
@@ -332,31 +370,19 @@ class EvidenceMemory:
             validation_policy_sha256=POLICY_SHA,
             verifier_id="EvidenceValidator",
             fact_sha256=result.fact_sha256,
+            promoted_item_sha256=_canonical_digest(
+                ValidationReceipt.item_payload(promoted)),
+            store_id=self.store.store_id,
             nonce=secrets.token_hex(16),
             created_at=datetime.now(timezone.utc).isoformat(),
         ).sign(self.validator.signer)
-        # commit_promoted() validates the HMAC, re-verifies the manifest and
-        # registers the nonce (replay protection) atomically.
+        # The receipt is embedded in the SAME item that is committed; no
+        # detached receipt argument exists to be substituted.
+        promoted = promoted.model_copy(update={
+            "validation_receipt": receipt.model_dump(mode="json")})
         return self.store.commit_promoted(
-            current.model_copy(update={
-                "version": current.version + 1,
-                "state": target_state,
-                "parent_id": item_id,
-                "provenance": prov,
-                "validator_evidence_sha": result.fact_sha256,
-                "validation_receipt": receipt.model_dump(mode="json"),
-                # REPLICATED must support cross-domain transfer (>=0.6).
-                "confidence": (0.9 if target_state == "REPLICATED"
-                               else 0.7 if target_state == "SUPPORTED"
-                               else min(1.0, current.confidence + 0.1)),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "note": json.dumps(
-                    audit_note, ensure_ascii=False, sort_keys=True)[:2000],
-            }),
-            receipt.model_dump(mode="json"),
-            signer=self.validator.signer,
-            manifest_resolver=self.validator.manifest_resolver,
-        )
+            promoted, signer=self.validator.signer,
+            manifest_resolver=self.validator.manifest_resolver)
 
 
 def _tokens(text: str) -> list[str]:

@@ -11,6 +11,7 @@ Append-only JSONL; no ORM, no vector DB (consistent with M4 audit conclusion).
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,6 +120,9 @@ class ResearchMemoryStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # A.5: stable store identity derived from its canonical path. The
+        # receipt binds it; a receipt from another store cannot be replayed.
+        self.store_id = _sha({"store_path": str(self.path.resolve())})[:32]
         self._items: list[KnowledgeItem] = []
         self._receipt_nonces: set[str] = set()
         self.integrity_ok = True
@@ -150,47 +154,98 @@ class ResearchMemoryStore:
         return self._append(item)
 
     def commit_promoted(
-        self, item: KnowledgeItem, receipt: dict[str, Any],
-        *, signer: Any, manifest_resolver: Any | None = None,
+        self, item: KnowledgeItem, *, signer: Any,
+        manifest_resolver: Any | None = None,
     ) -> KnowledgeItem:
-        """THE ONLY path to a promoted state. Validates the HMAC receipt,
-        re-verifies the real manifest, and rejects replay."""
+        """A: THE ONLY promoted-state path.
+
+        A.1/A.2: the receipt is taken ONLY from `item.validation_receipt` --
+        no detached argument can be substituted for the committed payload.
+        """
         from .evidence_memory import ValidationReceipt
-        vr = ValidationReceipt(**receipt) if isinstance(receipt, dict) else receipt
-        if item.state in ("SUPPORTED", "REPLICATED"):
-            if vr.target_state != item.state or vr.item_id != item.item_id:
-                raise ValueError("receipt does not bind this item/state")
-            if vr.fact_sha256 != item.validator_evidence_sha:
-                raise ValueError("receipt.fact_sha256 mismatch")
-            if not vr.is_signed_by(signer):
-                raise ValueError("receipt HMAC signature invalid")
-            if vr.nonce in self._receipt_nonces:
+        from .receipt_signer import _canonical_digest, StoreLock
+        if item.state not in ("SUPPORTED", "REPLICATED"):
+            return self._append(item)
+        embedded = item.validation_receipt
+        if not embedded:
+            raise ValueError("promoted item has no embedded receipt")
+        vr = (ValidationReceipt(**embedded) if isinstance(embedded, dict)
+              else embedded)
+        if vr.target_state != item.state or vr.item_id != item.item_id:
+            raise ValueError("receipt does not bind this item/state")
+        if vr.fact_sha256 != item.validator_evidence_sha:
+            raise ValueError("receipt.fact_sha256 mismatch")
+        if not vr.is_signed_by(signer):
+            raise ValueError("receipt HMAC signature invalid")
+        # A.3/A.4: bind the COMPLETE promoted item content.
+        if _canonical_digest(ValidationReceipt.item_payload(item)) != \
+                vr.promoted_item_sha256:
+            raise ValueError("promoted_item_sha256 mismatch: item was changed")
+        # A.5: cross-store replay blocked.
+        if vr.store_id != self.store_id:
+            raise ValueError("receipt belongs to a different memory store")
+        if vr.nonce in self._receipt_nonces:
+            raise ValueError("receipt nonce replayed")
+        if manifest_resolver is None:
+            raise ValueError("no manifest_resolver; receipt cannot be verified")
+        manifest = manifest_resolver(vr.manifest_sha256)
+        if manifest is None:
+            raise ValueError("receipt manifest cannot be resolved")
+        if _canonical_digest(manifest) != vr.manifest_sha256:
+            raise ValueError("manifest content does not match receipt")
+        # A.6/A.7/A.8: serialize; append durably FIRST, then update memory and
+        # register the nonce. A failed write consumes neither nonce nor state.
+        with StoreLock(self.path):
+            # A.6/A.8: check nonce against DURABLE state, not just this
+            # instance's memory -- another process may have used it.
+            if vr.nonce in self._receipt_nonces or \
+                    self._nonce_on_disk(vr.nonce):
                 raise ValueError("receipt nonce replayed")
-            # P0-1-6: MANDATORY re-verification of the actual manifest.
-            # A resolver that cannot locate/recompute it fails closed.
-            if manifest_resolver is None:
-                raise ValueError("no manifest_resolver; receipt cannot be verified")
-            manifest = manifest_resolver(vr.manifest_sha256)
-            if manifest is None:
-                raise ValueError("receipt manifest cannot be resolved")
-            from .receipt_signer import _canonical_digest
-            if _canonical_digest(manifest) != vr.manifest_sha256:
-                raise ValueError("manifest content does not match receipt")
+            written = self._append_locked(item)
             self._receipt_nonces.add(vr.nonce)
-        return self._append(item)
+        return written
+
+    def _nonce_on_disk(self, nonce: str) -> bool:
+        if not nonce or not self.path.exists():
+            return False
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                if (json.loads(line).get("validation_receipt") or {}).get(
+                        "nonce") == nonce:
+                    return True
+            except (ValueError, TypeError):
+                continue
+        return False
 
     def _append(self, item: KnowledgeItem) -> KnowledgeItem:
-        # P0-B2: append-only integrity chain. row_sha covers ALL fields except
-        # itself; prev_row_sha links to the last persisted row.
-        prev = self._items[-1].row_sha256 if self._items else ""
+        from .receipt_signer import StoreLock
+        with StoreLock(self.path):
+            return self._append_locked(item)
+
+    def _append_locked(self, item: KnowledgeItem) -> KnowledgeItem:
+        # Caller holds StoreLock. A.8: derive prev from the DURABLE last row
+        # on disk, never from a possibly stale per-instance in-memory list.
+        # Multiple process/thread writers then extend the SAME chain.
+        prev = ""
+        if self.path.exists():
+            last = self.path.read_text(encoding="utf-8").strip().splitlines()
+            if last:
+                prev = json.loads(last[-1]).get("row_sha256", "")
         item = item.model_copy(update={"prev_row_sha256": prev})
         payload = item.model_dump(mode="json")
         payload.pop("row_sha256", None)
         item = item.model_copy(update={"row_sha256": _sha(payload)})
+        line = (json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
+                           sort_keys=True) + "\n").encode("utf-8")
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)  # durable append before in-memory mutation
+        finally:
+            os.close(fd)
         self._items.append(item)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False,
-                                sort_keys=True) + "\n")
         return item
 
     def verify_integrity(self) -> bool:
