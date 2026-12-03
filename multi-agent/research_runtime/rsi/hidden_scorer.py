@@ -128,8 +128,8 @@ def quality_judgment(metric: str, data: dict[str, Any]) -> dict[str, Any]:
     """Content-based judgment; non-objective metrics stay INCONCLUSIVE."""
     from .scientific_quality import (
         question_quality, hypothesis_quality, theory_discrimination,
-        experiment_design_quality, evidence_judgment, blind_review_metric,
-        BLIND_REVIEW_METRICS)
+        experiment_design_quality, execution_validity, evidence_judgment,
+        blind_review_metric, BLIND_REVIEW_METRICS)
     if metric in BLIND_REVIEW_METRICS:
         return blind_review_metric(metric)
     mapping = {
@@ -141,10 +141,13 @@ def quality_judgment(metric: str, data: dict[str, Any]) -> dict[str, Any]:
             data.get("theories", []), (data.get("experiments") or [None])[0]),
         "experiment_design_quality": lambda: experiment_design_quality(
             data.get("experiments", [])),
-        "experiment_execution_validity": lambda: experiment_design_quality(
-            data.get("experiments", [])),
+        # P1-6: execution validity checks REAL execution records, never
+        # reuses design text criteria. No verifier -> INCONCLUSIVE.
+        "experiment_execution_validity": lambda: execution_validity(
+            data.get("experiments", []),
+            execution_verifier=None),
         "evidence_judgment_accuracy": lambda: evidence_judgment(
-            data.get("evidence_refs", [])),
+            data.get("evidence_refs", []), resolver=None),
     }
     fn = mapping.get(metric)
     return fn() if fn else blind_review_metric(metric)

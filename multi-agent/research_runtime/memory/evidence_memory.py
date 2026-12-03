@@ -48,6 +48,10 @@ class ExperimentFact(BaseModel):
     engine_version: str = ""
     evaluation_version: str = ""
     random_seeds: tuple[int, ...] = ()
+    # P1-7: each seed must bind to an INDEPENDENT execution record. Multiple
+    # seeds sharing one run_id is not replication and is rejected.
+    run_id: str = ""
+    seed_run_ids: dict[int, str] = Field(default_factory=dict)
     metrics: dict[str, float] = Field(default_factory=dict)
     uncertainty: dict[str, float] = Field(default_factory=dict)
     failures: tuple[str, ...] = ()
@@ -294,12 +298,29 @@ class EvidenceMemory:
         self.store = store
         self.validator = validator or EvidenceValidator()
 
+    @staticmethod
+    def _validate_seed_bindings(fact: ExperimentFact) -> None:
+        """P1-7: seeds unique; each bound to its OWN execution record."""
+        if len(set(fact.random_seeds)) != len(fact.random_seeds):
+            raise ValueError("duplicate random seeds in ExperimentFact")
+        if fact.seed_run_ids:
+            explicit = [fact.seed_run_ids[s] for s in fact.random_seeds
+                        if s in fact.seed_run_ids]
+            if len(set(explicit)) != len(explicit):
+                raise ValueError(
+                    "multiple seeds share one run_id; not independent execution")
+            missing = [s for s in fact.random_seeds if s not in fact.seed_run_ids]
+            if missing:
+                raise ValueError(
+                    f"seeds without independent execution records: {missing}")
+
     def record_experiment(
         self, fact: ExperimentFact, *, origin: str = "EXPERIMENT",
     ) -> KnowledgeItem:
         """Always append a new version; never overwrite prior records."""
         if not fact.is_complete():
             raise ValueError("incomplete ExperimentFact cannot enter memory")
+        self._validate_seed_bindings(fact)
         prov = fact.to_provenance()
         item = KnowledgeItem(
             item_id=f"exp_{fact.experiment_id}_{_sha(fact.to_dict())[:8]}",

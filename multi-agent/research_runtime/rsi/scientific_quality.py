@@ -21,6 +21,103 @@ BLIND_REVIEW_METRICS = (
     "novelty", "scientific_significance", "research_creativity",
 )
 
+# P1-6: only these states may contribute to an OFFICIAL scientific score.
+# Pure text heuristics are SCREENING_ONLY until an independent resolver /
+# execution verifier confirms the cited anchors.
+ASSESSED = "ASSESSED"
+SCREENING_ONLY = "SCREENING_ONLY"
+INCONCLUSIVE = "INCONCLUSIVE"
+
+
+def normalize_questions(questions: Any) -> list[dict[str, Any]]:
+    """P1-6: unified schema. list[str] is NOT silently accepted by a
+    dict-only scorer; non-dict items are rejected rather than coerced."""
+    if questions is None:
+        return []
+    if not isinstance(questions, (list, tuple)):
+        raise ValueError("questions_found must be a list of structured dicts")
+    out: list[dict[str, Any]] = []
+    for q in questions:
+        if isinstance(q, dict):
+            out.append(q)
+        elif isinstance(q, str):
+            # Legacy free-text question cannot be graded against the dict
+            # schema; wrap it but mark it explicitly as ungradable.
+            out.append({"question": q, "_schema": "LEGACY_STRING"})
+        else:
+            raise ValueError("questions_found items must be dict or str")
+    return out
+
+
+def _counts(items: list[dict[str, Any]], status: str) -> dict[str, int]:
+    """P1-6: per-metric assessed/inconclusive/excluded counts."""
+    n = len(items)
+    if status == ASSESSED:
+        return {"assessed_n": n, "inconclusive_n": 0, "excluded_n": 0}
+    if status == INCONCLUSIVE:
+        return {"assessed_n": 0, "inconclusive_n": n, "excluded_n": 0}
+    return {"assessed_n": 0, "inconclusive_n": 0, "excluded_n": n}
+
+
+def evaluate_evidence_refs(
+    refs: list[Any], resolver: Any | None = None,
+) -> dict[str, Any]:
+    """P1-6: evidence refs must cite real evidence_id/raw/claim and be
+    confirmed by an INDEPENDENT resolver. Without a resolver -> SCREENING_ONLY.
+    """
+    valid_ids: list[str] = []
+    malformed = 0
+    for e in refs or []:
+        if not isinstance(e, dict):
+            malformed += 1
+            continue
+        eid = _text(e.get("evidence_id") or e.get("evidence_ref"))
+        raw = _text(e.get("raw_observation_ref") or e.get("raw_data_hash"))
+        claim = _text(e.get("conclusion_claim") or e.get("claim"))
+        if not (eid and raw and claim):
+            malformed += 1
+            continue
+        valid_ids.append(eid)
+    verdict = "UNVERIFIED"
+    if resolver is not None and valid_ids:
+        try:
+            verdict = "VERIFIED" if all(
+                bool(resolver(eid)) for eid in valid_ids) else "REJECTED"
+        except Exception:
+            verdict = "UNVERIFIED"
+    return {"ids": valid_ids, "malformed": malformed, "verdict": verdict,
+            "independently_verified": verdict == "VERIFIED"}
+
+
+def execution_validity(
+    experiments: list[dict[str, Any]],
+    execution_verifier: Any | None = None,
+) -> dict[str, Any]:
+    """P1-6: experiment_execution_validity checks REAL execution records,
+    NOT experiment design text. Without a verifier -> INCONCLUSIVE.
+    """
+    records = [e for e in (experiments or []) if isinstance(e, dict)]
+    run_ids = [_text(e.get("run_id") or e.get("execution_id")) for e in records]
+    run_ids = [r for r in run_ids if r]
+    if not run_ids:
+        return {"score": None, "status": INCONCLUSIVE,
+                "reason": "no real execution records",
+                "evidence_refs": [], **_counts([], INCONCLUSIVE)}
+    if execution_verifier is None:
+        return {"score": None, "status": INCONCLUSIVE,
+                "reason": "no independent execution verifier",
+                "evidence_refs": run_ids, **_counts(records, INCONCLUSIVE)}
+    try:
+        verified = [r for r in run_ids if bool(execution_verifier(r))]
+    except Exception:
+        verified = []
+    ok = bool(verified) and len(verified) == len(run_ids)
+    return {"score": (1.0 if ok else 0.0),
+            "status": ASSESSED if ok else SCREENING_ONLY,
+            "evidence_refs": run_ids,
+            "verified_run_ids": verified,
+            **_counts(records, ASSESSED if ok else SCREENING_ONLY)}
+
 
 def _text(v: Any) -> str:
     return str(v or "").strip()
@@ -46,8 +143,12 @@ def _has_threshold(v: Any) -> bool:
 def question_quality(questions: list[dict[str, Any]]) -> dict[str, Any]:
     """Checkable criteria: substantive question, stated gap, testable intent,
     non-duplicate. Repetition of empty questions yields ZERO."""
+    questions = normalize_questions(questions)
     if not questions:
-        return {"score": 0.0, "n": 0, "criteria": {}, "status": "NO_ARTIFACT"}
+        return {"score": 0.0, "n": 0, "criteria": {}, "status": "NO_ARTIFACT",
+                "assessment_basis": "STRUCTURAL_SCREENING",
+                "assessed_n": 0, "inconclusive_n": 0, "excluded_n": 0,
+                "evidence_refs": []}
     good, seen = 0, set()
     criteria = {}
     for q in questions:
@@ -80,7 +181,10 @@ def question_quality(questions: list[dict[str, Any]]) -> dict[str, Any]:
             for q in questions if isinstance(q, dict)}) == len(questions),
     }
     return {"score": min(1.0, good / n), "n": len(questions),
-            "n_quality": good, "criteria": criteria, "status": "ASSESSED"}
+            "n_quality": good, "criteria": criteria, "status": "ASSESSED",
+            "assessment_basis": "STRUCTURAL_SCREENING",
+            "assessed_n": good, "inconclusive_n": 0,
+            "excluded_n": len(questions) - good, "evidence_refs": []}
 
 
 def hypothesis_quality(hypotheses: list[dict[str, Any]]) -> dict[str, Any]:
@@ -114,7 +218,10 @@ def hypothesis_quality(hypotheses: list[dict[str, Any]]) -> dict[str, Any]:
                 criteria[k] = True
     n = max(1, len(hypotheses))
     return {"score": min(1.0, good / n), "criteria": criteria,
-            "n_quality": good, "status": "ASSESSED"}
+            "n_quality": good, "status": "ASSESSED",
+            "assessment_basis": "STRUCTURAL_SCREENING",
+            "assessed_n": good, "inconclusive_n": 0,
+            "excluded_n": len(hypotheses) - good, "evidence_refs": []}
 
 
 def theory_discrimination(theories: list[dict[str, Any]],
@@ -125,14 +232,16 @@ def theory_discrimination(theories: list[dict[str, Any]],
                      "discriminating_experiment_result": False,
                      "self_report_ignored": True,
                      "predictions_matched_by_observation": 0}
+    base_counts = {"assessed_n": 0, "inconclusive_n": 0, "excluded_n": 0,
+                   "evidence_refs": [], "assessment_basis": "STRUCTURAL_SCREENING"}
     if not theories or len(theories) < 2:
         return {"score": 0.0, "status": "INSUFFICIENT_THEORIES",
-                "criteria": base_criteria}
+                "criteria": base_criteria, **base_counts}
     preds = [_text(t.get("predicted_observation") or t.get("prediction"))
              for t in theories if isinstance(t, dict)]
     if not all(_substantive(p, 3) for p in preds) or len(set(preds)) < 2:
         return {"score": 0.0, "status": "SAME_PREDICTIONS",
-                "criteria": base_criteria}
+                "criteria": base_criteria, **base_counts}
     exp = experiment or {}
     design = _text(exp.get("design") or exp.get("description"))
     # G: a self-reported `distinguishes_theories` boolean is NOT a credential.
@@ -149,7 +258,10 @@ def theory_discrimination(theories: list[dict[str, Any]],
                          "discriminating_experiment_result": has_evidence,
                          "self_report_ignored": True,
                          "predictions_matched_by_observation": matches,
-                         "external_verification": "NOT_AVAILABLE"}}
+                         "external_verification": "NOT_AVAILABLE"},
+            "assessed_n": 0, "inconclusive_n": 0,
+            "excluded_n": len(preds) if not has_evidence else 0,
+            "evidence_refs": [], "assessment_basis": "STRUCTURAL_SCREENING"}
 
 
 def experiment_design_quality(experiments: list[dict[str, Any]]) -> dict[str, Any]:
@@ -179,10 +291,15 @@ def experiment_design_quality(experiments: list[dict[str, Any]]) -> dict[str, An
             agg[k] = agg[k] or v
     n = max(1, len(experiments))
     return {"score": min(1.0, good / n), "criteria": agg,
-            "n_quality": good, "status": "ASSESSED"}
+            "n_quality": good, "status": "ASSESSED",
+            "assessment_basis": "STRUCTURAL_SCREENING",
+            "assessed_n": good, "inconclusive_n": 0,
+            "excluded_n": len(experiments) - good, "evidence_refs": []}
 
 
-def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
+def evidence_judgment(
+    evidence: list[dict[str, Any]], resolver: Any | None = None,
+) -> dict[str, Any]:
     """G: judge evidence against ACTUAL evidence ids + raw observations.
 
     A self-reported `supports_conclusion=True` is NOT a verified judgment.
@@ -190,7 +307,12 @@ def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
     checkable conclusion relationship. Contradiction lowers the score.
     """
     if not evidence:
-        return {"score": 0.0, "status": "NO_EVIDENCE"}
+        return {"score": 0.0, "status": "NO_EVIDENCE",
+                "assessment_basis": "STRUCTURAL_SCREENING",
+                "assessed_n": 0, "inconclusive_n": 0, "excluded_n": 0,
+                "evidence_refs": []}
+    # P1-6: independently validate the cited anchors when a resolver exists.
+    resolved = evaluate_evidence_refs(evidence, resolver=resolver)
     consistent = contradictory = 0
     for e in evidence:
         if not isinstance(e, dict):
@@ -210,17 +332,29 @@ def evidence_judgment(evidence: list[dict[str, Any]]) -> dict[str, Any]:
     # G: even with anchors, this is only STRUCTURAL SCREENING -- the runner
     # could invent the ids. A verified judgment requires an external evidence
     # resolver; without one we never claim ASSESSED/verified.
+    independently_verified = resolved["independently_verified"]
     return {"score": max(0.0, min(1.0, raw)), "consistent": consistent,
-            "contradictory": contradictory, "status": "SCREENING_ONLY",
+            "contradictory": contradictory,
+            # P1-6: only with an independent resolver can this be ASSESSED.
+            "status": ASSESSED if independently_verified else SCREENING_ONLY,
+            "assessment_basis": ("INDEPENDENT_RESOLVER" if independently_verified
+                                 else "STRUCTURAL_SCREENING"),
+            "assessed_n": consistent if independently_verified else 0,
+            "inconclusive_n": 0,
+            "excluded_n": contradictory + (0 if independently_verified else consistent),
+            "evidence_refs": resolved["ids"],
             "criteria": {"evidence_id_present": consistent > 0,
                          "raw_observation_bound": consistent > 0,
                          "conclusion_bound": consistent > 0,
                          "self_report_ignored": True,
-                         "external_verification": "NOT_AVAILABLE"}}
+                         "external_verification": resolved["verdict"]}}
 
 
 def blind_review_metric(name: str) -> dict[str, Any]:
     """Metrics that cannot be objectively auto-scored stay INCONCLUSIVE."""
     return {"score": None, "status": "INCONCLUSIVE",
             "reason": f"{name} requires independent blind review; "
-                      "ARR self-assessment is not a truth source"}
+                      "ARR self-assessment is not a truth source",
+            "assessment_basis": "BLIND_REVIEW_REQUIRED",
+            "assessed_n": 0, "inconclusive_n": 1, "excluded_n": 0,
+            "evidence_refs": []}

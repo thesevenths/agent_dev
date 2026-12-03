@@ -74,7 +74,8 @@ class TestKnowledgeStatus:
             state="SUPPORTED", validator_evidence_sha="c" * 64, validation_receipt=_receipt("k2", "SUPPORTED"), provenance=_prov(), confidence=0.8,
             applicability=("small dataset",)))
         assert item.state == "SUPPORTED"
-        assert store.latest("k2") is item
+        # P1-7: latest() reloads from disk, so compare durable content.
+        assert store.latest("k2").model_dump() == item.model_dump()
 
     def test_all_12_entity_kinds(self):
         assert len(EVIDENCE_ENTITY_KINDS) == 12
@@ -298,3 +299,57 @@ class TestHApplicabilitySafeMemory:
                           counterevidence=("counterexample X",))
         v = applicability_verdict(item, "physics data small samples")
         assert v["verdict"] == "NEEDS_TARGET_VERIFICATION"
+
+
+class TestP1MemoryConsistencyAndSeeds:
+    def test_refresh_from_disk_sees_other_writer(self, tmp_path):
+        import json
+        path = tmp_path / "m.jsonl"
+        s1 = ResearchMemoryStore(path)
+        s2 = ResearchMemoryStore(path)
+        s1.add(KnowledgeItem(item_id="w1", entity_kind="ScientificFinding",
+                             claim="written by process 1"))
+        # s2 did not write it; refresh must see it
+        assert all(x.item_id != "w1" for x in s2._items)
+        s2.refresh_from_disk()
+        assert any(x.item_id == "w1" for x in s2.all())
+
+    def test_verify_integrity_reads_disk_not_memory(self, tmp_path):
+        path = tmp_path / "m.jsonl"
+        s = ResearchMemoryStore(path)
+        s.add(KnowledgeItem(item_id="a", entity_kind="ScientificFinding",
+                            claim="original"))
+        assert s.verify_integrity()
+        # tamper the durable file directly
+        rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        rows[0]["claim"] = "TAMPERED"
+        path.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+        assert not s.verify_integrity()  # in-memory copy is still valid
+
+    def test_duplicate_seeds_rejected(self):
+        from research_runtime.memory import ExperimentFact, EvidenceMemory
+        fact = ExperimentFact(
+            experiment_id="e", raw_data_hash="r", configuration_hash="c",
+            dataset_version="d", engine_version="g", evaluation_version="v",
+            code_commit="cc", random_seeds=(1, 2, 2), uncertainty={"mse": 0.1})
+        with pytest.raises(ValueError, match="duplicate random seeds"):
+            EvidenceMemory._validate_seed_bindings(fact)
+
+    def test_three_seeds_same_run_id_rejected(self):
+        from research_runtime.memory import ExperimentFact, EvidenceMemory
+        fact = ExperimentFact(
+            experiment_id="e", raw_data_hash="r", configuration_hash="c",
+            dataset_version="d", engine_version="g", evaluation_version="v",
+            code_commit="cc", random_seeds=(1, 2, 3), uncertainty={"mse": 0.1},
+            seed_run_ids={1: "same", 2: "same", 3: "same"})
+        with pytest.raises(ValueError, match="share one run_id"):
+            EvidenceMemory._validate_seed_bindings(fact)
+
+    def test_distinct_run_ids_accepted(self):
+        from research_runtime.memory import ExperimentFact, EvidenceMemory
+        fact = ExperimentFact(
+            experiment_id="e", raw_data_hash="r", configuration_hash="c",
+            dataset_version="d", engine_version="g", evaluation_version="v",
+            code_commit="cc", random_seeds=(1, 2, 3), uncertainty={"mse": 0.1},
+            seed_run_ids={1: "r1", 2: "r2", 3: "r3"})
+        EvidenceMemory._validate_seed_bindings(fact)  # no raise

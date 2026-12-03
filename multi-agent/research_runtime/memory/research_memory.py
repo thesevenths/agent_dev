@@ -228,11 +228,12 @@ class ResearchMemoryStore:
         # Caller holds StoreLock. A.8: derive prev from the DURABLE last row
         # on disk, never from a possibly stale per-instance in-memory list.
         # Multiple process/thread writers then extend the SAME chain.
-        prev = ""
-        if self.path.exists():
-            last = self.path.read_text(encoding="utf-8").strip().splitlines()
-            if last:
-                prev = json.loads(last[-1]).get("row_sha256", "")
+        # P1-7: re-verify the FULL durable chain INSIDE the lock before
+        # extending it; a corrupt chain must never be appended to.
+        disk_items = self._disk_items()
+        if not self._chain_valid(disk_items):
+            raise ValueError("memory chain corrupt; refusing append")
+        prev = disk_items[-1].row_sha256 if disk_items else ""
         item = item.model_copy(update={"prev_row_sha256": prev})
         payload = item.model_dump(mode="json")
         payload.pop("row_sha256", None)
@@ -248,10 +249,36 @@ class ResearchMemoryStore:
         self._items.append(item)
         return item
 
-    def verify_integrity(self) -> bool:
-        """P0-B2: re-verify the append-only hash chain over all rows."""
+    def _disk_items(self) -> list[KnowledgeItem]:
+        """Read ALL rows fresh from disk (P1-7: no stale in-memory view)."""
+        items: list[KnowledgeItem] = []
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    items.append(KnowledgeItem(**json.loads(line)))
+        return items
+
+    def refresh_from_disk(self) -> None:
+        """P1-7: reload durable state so another process's writes are visible."""
+        items = self._disk_items()
+        # Verify before adopting; never silently accept a broken chain.
+        if not self._chain_valid(items):
+            raise ValueError(
+                f"research memory integrity chain broken at {self.path}; "
+                "refusing refresh")
+        self._items = items
+        nonces: set[str] = set()
+        for item in items:
+            nonce = (item.validation_receipt or {}).get("nonce")
+            if nonce:
+                nonces.add(str(nonce))
+        self._receipt_nonces = nonces
+        self.integrity_ok = True
+
+    @staticmethod
+    def _chain_valid(items: list[KnowledgeItem]) -> bool:
         prev = ""
-        for item in self._items:
+        for item in items:
             if item.prev_row_sha256 != prev:
                 return False
             payload = item.model_dump(mode="json")
@@ -261,13 +288,27 @@ class ResearchMemoryStore:
             prev = row_sha
         return True
 
+    def verify_integrity(self) -> bool:
+        """P1-7: verify the DURABLE full chain (disk), not instance memory."""
+        return self._chain_valid(self._disk_items())
+
     def latest(self, item_id: str) -> KnowledgeItem | None:
+        # P1-7: see writes from other processes.
+        try:
+            self.refresh_from_disk()
+        except ValueError:
+            pass  # corrupt chain: caller sees prior state; verify_integrity fails
         for item in reversed(self._items):
             if item.item_id == item_id:
                 return item
         return None
 
     def all(self) -> list[KnowledgeItem]:
+        # P1-7: another process may have appended since this instance loaded.
+        try:
+            self.refresh_from_disk()
+        except ValueError:
+            pass
         return list(self._items)
 
     def retrieve(

@@ -1204,3 +1204,42 @@ class TestP1StatisticalGateBounds:
         assert r2.statistical_report == r.statistical_report
         assert r2.verdicts == r.verdicts
         assert [x.to_dict() for x in r2.records] == [x.to_dict() for x in r.records]
+
+
+class TestP1ScientificQualitySchema:
+    def test_questions_schema_fields(self):
+        from research_runtime.rsi.scientific_quality import question_quality
+        r = question_quality([{"question": "What causes X under Y?",
+                               "research_gap": "prior work ignored Y"}])
+        for k in ("assessed_n", "inconclusive_n", "excluded_n", "evidence_refs"):
+            assert k in r
+        assert r["assessment_basis"] == "STRUCTURAL_SCREENING"
+
+    def test_list_string_questions_wrapped_not_crash(self):
+        from research_runtime.rsi.scientific_quality import normalize_questions
+        out = normalize_questions(["what causes X"])
+        assert out == [{"question": "what causes X", "_schema": "LEGACY_STRING"}]
+
+    def test_evidence_independent_resolver_upgrades_status(self):
+        from research_runtime.rsi.scientific_quality import evidence_judgment
+        ev = [{"evidence_id": "ev1", "raw_observation_ref": "r",
+               "conclusion_claim": "c", "supports_conclusion": True}]
+        un = evidence_judgment(ev)
+        assert un["status"] == "SCREENING_ONLY"
+        ok = evidence_judgment(ev, resolver=lambda eid: {"id": eid})
+        assert ok["status"] == "ASSESSED"
+        assert ok["evidence_refs"] == ["ev1"]
+
+    def test_execution_validity_without_verifier_is_inconclusive(self):
+        from research_runtime.rsi.scientific_quality import execution_validity
+        r = execution_validity([{"run_id": "run1"}])
+        assert r["status"] == "INCONCLUSIVE" and r["score"] is None
+        ok = execution_validity([{"run_id": "run1"}],
+                                execution_verifier=lambda r: True)
+        assert ok["status"] == "ASSESSED" and ok["score"] == 1.0
+
+    def test_blind_review_metrics_have_counts(self):
+        from research_runtime.rsi.scientific_quality import blind_review_metric
+        r = blind_review_metric("novelty")
+        assert r["status"] == "INCONCLUSIVE" and r["score"] is None
+        assert r["inconclusive_n"] == 1 and r["assessed_n"] == 0
