@@ -116,6 +116,77 @@ def issue_envelope(
         nonce=nonce).sign(signer)
 
 
+@dataclass(frozen=True)
+class ResearchExecutionReceipt:
+    """P0-2: proof that a SPECIFIC bundle came from a SPECIFIC dispatch.
+
+    Binds campaign/task/question/context/arm/generation/seed/harness/runner/
+    run/bundle identity + a nonce. Without a valid, signed receipt the bundle
+    is NOT scoreable: a self-issued bundle cannot claim independent execution.
+    """
+    campaign_id: str
+    task_id: str
+    question_sha256: str
+    context_sha256: str
+    arm: str
+    generation: int
+    seed: int
+    harness_sha256: str
+    runner_version: str
+    run_id: str
+    bundle_sha256: str
+    nonce: str
+    signature: str = ""
+
+    def payload(self) -> dict[str, Any]:
+        return {"campaign_id": self.campaign_id, "task_id": self.task_id,
+                "question_sha256": self.question_sha256,
+                "context_sha256": self.context_sha256, "arm": self.arm,
+                "generation": self.generation, "seed": self.seed,
+                "harness_sha256": self.harness_sha256,
+                "runner_version": self.runner_version, "run_id": self.run_id,
+                "bundle_sha256": self.bundle_sha256, "nonce": self.nonce}
+
+    def sign(self, signer: Any) -> "ResearchExecutionReceipt":
+        object.__setattr__(self, "signature", signer.sign(self.payload()))
+        return self
+
+    def verify(
+        self, signer: Any, *, task: HiddenTask, campaign_id: str,
+        arm: str, generation: int, seed: int, harness_sha256: str,
+        bundle_sha256: str,
+    ) -> bool:
+        if not self.signature or not signer.verify(self.payload(), self.signature):
+            return False
+        return (self.campaign_id == campaign_id
+                and self.task_id == task.task_id
+                and self.question_sha256 == _sha(task.question)
+                and self.context_sha256 == _sha(task.context)
+                and self.arm == arm and self.generation == generation
+                and self.seed == seed
+                and self.harness_sha256 == harness_sha256
+                and self.bundle_sha256 == bundle_sha256
+                and bool(self.run_id) and bool(self.nonce))
+
+
+def issue_execution_receipt(
+    *, task: HiddenTask, campaign_id: str, arm: str, generation: int,
+    seed: int, harness_sha256: str, runner_version: str, run_id: str,
+    bundle: ResearchArtifactBundle, signer: Any,
+    nonce: str,
+) -> ResearchExecutionReceipt:
+    """Issue a receipt AFTER a successful dispatch. The run_id must be the
+    recorder-issued identity supplied by the caller (never engine-generated)."""
+    if not run_id:
+        raise ValueError("execution receipt requires a recorder-issued run_id")
+    return ResearchExecutionReceipt(
+        campaign_id=campaign_id, task_id=task.task_id,
+        question_sha256=_sha(task.question), context_sha256=_sha(task.context),
+        arm=arm, generation=generation, seed=seed,
+        harness_sha256=harness_sha256, runner_version=runner_version,
+        run_id=run_id, bundle_sha256=bundle.sha256, nonce=nonce).sign(signer)
+
+
 HiddenARRRunner = Callable[[str, dict[str, Any], int], ResearchArtifactBundle]
 # signature: (task_prompt, harness, seed) -> bundle; answer/rubric NOT passed
 

@@ -501,6 +501,10 @@ class TestNoHarnessLaundering:
 
 
 class TestHiddenTaskRealExecution:
+    @pytest.fixture(autouse=True)
+    def _key(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
+
     def test_hidden_task_strips_answer_and_rubric(self):
         from research_runtime.rsi.hidden_arr_runner import HiddenTask
         t = HiddenTask.from_config({
@@ -520,18 +524,23 @@ class TestHiddenTaskRealExecution:
             experiments=[{"id": "e1"}, {"id": "e2"}],
             agent_self_score=1.0)  # self-score ignored
         out = s.score_bundle(generation=1, arm="A", seed=1, bundle=bundle)
-        # Structural metric names are NOT scientific quality -> INCONCLUSIVE.
-        assert out["verdict"] == "INCONCLUSIVE"
-        assert out["bundle_sha256"] == bundle.sha256
+        # Structural metric names are NOT scientific quality -> fails closed
+        # (SCORING_FAILED, score=None), never a 0 in statistics.
+        assert out["status"] == "SCORING_FAILED"
+        assert out["score"] is None and out["usable"] is False
         # Empty bundle with self-score 1.0 must not be a PASS
         s2 = HiddenScorer([{"id": "h1", "check": "experiments", "threshold": 2}], 1)
         empty = ResearchArtifactBundle(task_id="h1", question="q", agent_self_score=1.0)
-        assert s2.score_bundle(generation=1, arm="A", seed=1,
-                               bundle=empty)["score"] == 0.0
+        o2 = s2.score_bundle(generation=1, arm="A", seed=1, bundle=empty)
+        assert o2["score"] is None and o2["usable"] is False
         s.cleanup(); s2.cleanup()
 
 
 class TestHiddenMultiTaskRegression:
+    @pytest.fixture(autouse=True)
+    def _key(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "test-hidden-key-0123456789abcdef")
+
     def test_multiple_hidden_tasks_do_not_crash(self, tmp_path):
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
@@ -855,9 +864,17 @@ class TestFMultiTaskStatistics:
         monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "stats-hidden-key-0123456789")
         from research_runtime.rsi import CampaignConfig
         tasks = [
-            {"id": "h1", "metric": "overall", "threshold": 0.9},
-            {"id": "h2", "metric": "overall", "threshold": 0.9},
+            {"id": "h1", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
+            {"id": "h2", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
         ]
+        def _runner(prompt, harness, seed):
+            from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+            d = __import__("json").loads(prompt)
+            return ResearchArtifactBundle(
+                task_id=d["task_id"], question=d["question"],
+                evidence_refs=[{"evidence_id": "ev", "raw_observation_ref": "r",
+                                "conclusion_claim": "c",
+                                "supports_conclusion": True}])
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path, config=CampaignConfig(
                 generations=3, terminal_generation=2,
@@ -865,11 +882,7 @@ class TestFMultiTaskStatistics:
             baseline_harness={"h": 1},
             evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
             hidden_tasks=tasks, evaluator=lambda t, h, s: 0.1,
-            hidden_arr_runner=lambda prompt, harness, seed: __import__(
-                "research_runtime.rsi.hidden_arr_runner",
-                fromlist=["ResearchArtifactBundle"]).ResearchArtifactBundle(
-                    task_id=__import__("json").loads(prompt)["task_id"],
-                    question=__import__("json").loads(prompt)["question"]))
+            hidden_arr_runner=_runner)
         tasks_seen = {o["task_id"] for o in
                       r.statistical_report["observations"]}
         assert tasks_seen == {"h1", "h2"}
@@ -899,6 +912,95 @@ class TestGScientificRubricAntiSelfReport:
         s = HiddenScorer([{"id": "h1", "metric": "novelty", "threshold": 0.5}], 1)
         out = s.score_bundle(generation=1, arm="A", seed=1,
             bundle=ResearchArtifactBundle(task_id="h1", question="q"))
-        assert out["verdict"] == "INCONCLUSIVE"
-        assert out["scientific_quality"][0]["counted_in_score"] is False
+        # P0-2: a non-objective metric with 0 scorable items is NOT converted
+        # to a 0 score -- it fails closed and never enters statistics.
+        assert out["status"] == "SCORING_FAILED"
+        assert out["score"] is None and out["n"] == 0
+        assert out["usable"] is False
+        s.cleanup()
+
+
+class TestP0HiddenFailClosed:
+    """P0-2: failures/inconclusive/unsigned NEVER become PASS statistics."""
+    def test_no_key_blocks_hidden_scoring(self, monkeypatch):
+        monkeypatch.delenv("ARR_HIDDEN_HMAC_KEY", raising=False)
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        s = HiddenScorer([{"id": "h1", "metric": "mean", "threshold": 0.5}], 1)
+        out = s.score_bundle(generation=1, arm="A", seed=1,
+                             bundle=ResearchArtifactBundle(task_id="h1", question="q"))
+        assert out["status"] == "SCORING_FAILED"
+        assert out["reason"] == "NO_SIGNING_KEY"
+        assert out["score"] is None and out["usable"] is False
+
+    def test_failure_score_is_none_not_zero(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "fc-key-0123456789abcdef")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        s = HiddenScorer([{"id": "h1", "metric": "mean", "threshold": 0.5}], 1)
+        out = s._failed("A", 1, "h1", 1, "worker timeout")
+        assert out["score"] is None
+        assert out["usable"] is False
+        assert out["status"] == "SCORING_FAILED"
+
+    def test_invalid_receipt_rejected(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "fc-key-0123456789abcdef")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import (
+            ResearchArtifactBundle, HiddenTask, ResearchExecutionReceipt)
+        s = HiddenScorer([{"id": "h1", "metric": "evidence_judgment_accuracy", "threshold": 0.5}], 1)
+        b = ResearchArtifactBundle(task_id="h1", question="q",
+            evidence_refs=[{"evidence_id": "e", "raw_observation_ref": "r",
+                            "conclusion_claim": "c",
+                            "supports_conclusion": True}])
+        task = HiddenTask(task_id="h1", question="q")
+        # receipt claiming a different seed
+        bad = ResearchExecutionReceipt(
+            campaign_id="c", task_id="h1", question_sha256="x",
+            context_sha256="x", arm="A", generation=1, seed=999,
+            harness_sha256="h", runner_version="v", run_id="r",
+            bundle_sha256=b.sha256, nonce="n")
+        from research_runtime.memory import ReceiptSigner
+        bad = bad.sign(ReceiptSigner(b"fc-key-0123456789abcdef"))
+        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=b,
+                             receipt=bad, task=task, harness_sha256="h",
+                             campaign_id="c")
+        assert out["status"] == "SCORING_FAILED"
+        assert out["reason"] == "RECEIPT_INVALID"
+        assert out["score"] is None
+
+    def test_worker_env_drops_secrets(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "fc-key-0123456789abcdef")
+        monkeypatch.setenv("ARR_EXECUTION_HMAC_KEY", "exec-key-secret")
+        from research_runtime.rsi.hidden_scorer import _worker_env
+        env = _worker_env()
+        assert "ARR_HIDDEN_HMAC_KEY" not in env
+        assert "ARR_EXECUTION_HMAC_KEY" not in env
+        assert "PYTHONPATH" in env
+
+    def test_valid_receipt_reaches_scored(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "fc-key-0123456789abcdef")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import (
+            ResearchArtifactBundle, HiddenTask, issue_execution_receipt)
+        from research_runtime.execution_record import ExecutionRecorder
+        from research_runtime.memory import ReceiptSigner
+        signer = ReceiptSigner(b"fc-key-0123456789abcdef")
+        s = HiddenScorer([{"id": "h1", "metric": "evidence_judgment_accuracy", "threshold": 0.5}], 1)
+        b = ResearchArtifactBundle(task_id="h1", question="q",
+            evidence_refs=[{"evidence_id": "e", "raw_observation_ref": "r",
+                            "conclusion_claim": "c",
+                            "supports_conclusion": True}])
+        task = HiddenTask(task_id="h1", question="q")
+        rec = ExecutionRecorder("r", signer)
+        run_id = rec.issue_run_id({"task": "h1"})
+        receipt = issue_execution_receipt(
+            task=task, campaign_id="c", arm="A", generation=1, seed=1,
+            harness_sha256="h", runner_version="v", run_id=run_id,
+            bundle=b, signer=signer, nonce="n")
+        out = s.score_bundle(generation=1, arm="A", seed=1, bundle=b,
+                             receipt=receipt, task=task, harness_sha256="h",
+                             campaign_id="c")
+        assert out["status"] == "SCORED"
+        assert out["score"] is not None and out["usable"] is True
+        assert out["signature_status"] == "SIGNED"
         s.cleanup()

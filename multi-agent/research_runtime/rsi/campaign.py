@@ -510,29 +510,74 @@ def run_recursive_harness_rsi_campaign(
                 # answer/rubric), then score the real research bundle.
                 if hidden_arr_runner is not None and env_signer is not None:
                     from .hidden_arr_runner import (
-                        HiddenTask, run_hidden_task, issue_envelope)
+                        HiddenTask, run_hidden_task, issue_envelope,
+                        issue_execution_receipt)
+                    from ..execution_record import ExecutionRecorder
+                    recorder = ExecutionRecorder(
+                        recorder_id=_sha({"workdir": str(out.resolve())})[:16],
+                        signer=env_signer)
+                    campaign_id = str(out.resolve())
                     for seed in cfg.seeds:
-                        bundles = []
+                        bundles: list[dict[str, Any]] = []
                         for h in hidden_tasks:
                             task = HiddenTask.from_config(h)
                             envelope = issue_envelope(
-                                task, str(out.resolve()), env_signer,
+                                task, campaign_id, env_signer,
                                 f"{seed}:{task.task_id}:{_sha(hidden_tasks)[:12]}")
-                            bundle = run_hidden_task(
-                                hidden_arr_runner, task, final_harness, seed,
-                                envelope=envelope, signer=env_signer,
-                                campaign_id=str(out.resolve()))
+                            try:
+                                bundle = run_hidden_task(
+                                    hidden_arr_runner, task, final_harness, seed,
+                                    envelope=envelope, signer=env_signer,
+                                    campaign_id=campaign_id)
+                            except Exception as exc:
+                                # P0-2: runner failure -> SCORING_FAILED, never 0.
+                                result.hidden_access_ledger.append({
+                                    "arm": arm, "seed": seed, "generation": gen,
+                                    "task_id": task.task_id,
+                                    "status": "SCORING_FAILED",
+                                    "reason": f"runner_error: {str(exc)[:200]}",
+                                })
+                                continue
                             if bundle is None:
                                 continue
+                            # Recorder-issued run_id bound to the real dispatch.
+                            run_id = recorder.issue_run_id({
+                                "campaign": campaign_id, "task": task.task_id,
+                                "arm": arm, "seed": seed,
+                                "harness_sha": final_harness_sha,
+                                "bundle_sha": bundle.sha256})
+                            receipt = issue_execution_receipt(
+                                task=task, campaign_id=campaign_id, arm=arm,
+                                generation=gen, seed=seed,
+                                harness_sha256=final_harness_sha,
+                                runner_version=_sha(
+                                    getattr(hidden_arr_runner, "__module__", "runner")
+                                    + getattr(hidden_arr_runner, "__qualname__", ""))[:16],
+                                run_id=run_id, bundle=bundle, signer=env_signer,
+                                nonce=f"{seed}:{task.task_id}:{run_id}")
                             scored = hidden.score_bundle(
-                                generation=gen, arm=arm, seed=seed, bundle=bundle)
+                                generation=gen, arm=arm, seed=seed, bundle=bundle,
+                                receipt=receipt, task=task,
+                                harness_sha256=final_harness_sha,
+                                campaign_id=campaign_id)
+                            # P0-2: carry the FULL scoring credential, never drop it.
+                            scored = dict(scored)
+                            scored["execution_receipt"] = receipt.payload()
+                            scored["execution_receipt_signature"] = receipt.signature
                             bundles.append(scored)
                         for scored in bundles:
                             tid = str(scored.get("task_id", ""))
                             if not tid:
                                 continue
-                            terminal_hidden_scores[(tid, seed)] = float(
-                                scored["score"])
+                            # P0-2: ONLY usable scores enter statistics.
+                            usable = (scored.get("status") == "SCORED"
+                                      and scored.get("signature_status") == "SIGNED"
+                                      and scored.get("usable") is True
+                                      and scored.get("score") is not None
+                                      and int(scored.get("n", 0) or 0) > 0)
+                            if usable:
+                                terminal_hidden_scores[(tid, seed)] = float(
+                                    scored["score"])
                             result.hidden_access_ledger.append({
                                 "arm": arm, "seed": seed, "generation": gen,
                                 "task_id": tid,
@@ -540,6 +585,12 @@ def run_recursive_harness_rsi_campaign(
                                 "rubric_sha256": scored.get("rubric_sha256", ""),
                                 "final_harness_sha": final_harness_sha,
                                 "status": scored.get("status", ""),
+                                "signature_status": scored.get("signature_status", ""),
+                                "usable": usable,
+                                "reason": scored.get("reason", ""),
+                                "execution_receipt": scored.get("execution_receipt", {}),
+                                "execution_receipt_signature": scored.get(
+                                    "execution_receipt_signature", ""),
                             })
                     # Do NOT also run the capability-threshold path: hidden
                     # tasks must be scored from real ARR research artifacts.

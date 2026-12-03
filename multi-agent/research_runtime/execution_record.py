@@ -355,6 +355,18 @@ class ExecutionRecorder:
             engine_metrics=(engine_output or {}).get("metrics", {}) or {},
             provenance_tier=VERIFIED_EXECUTION, collector_proof_sha256=proof)
 
+    def issue_run_id(self, binding: dict[str, Any]) -> str:
+        """Issue a run_id for a non-observation workflow (e.g. hidden dispatch).
+
+        Still recorder-owned and nonce-fresh; bound to the caller's identity
+        context so the same workflow cannot be replayed under a new id.
+        """
+        if self._signer is None:
+            raise ValueError("no signing key; run_id cannot be issued")
+        nonce = secrets.token_hex(16)
+        return sha({"recorder": self.recorder_id, "binding": binding,
+                    "nonce": nonce})[:32]
+
     def verify(self, att: ExecutionAttestation, raw: dict[str, Any]) -> bool:
         if not att.verify(self._signer):
             return False

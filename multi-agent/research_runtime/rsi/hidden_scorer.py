@@ -23,6 +23,22 @@ def _sha(obj: Any) -> str:
         obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+_SECRET_ENV_MARKERS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL")
+
+
+def _worker_env() -> dict[str, str]:
+    """P0-2: untrusted scoring workers must NOT inherit HMAC/secret keys.
+
+    Only PYTHONPATH is needed for the child to import research_runtime; all
+    secret-bearing variables are dropped even though the worker is in-process
+    launched. This is a defence-in-depth boundary, not container isolation.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if not any(m in k.upper() for m in _SECRET_ENV_MARKERS)}
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    return env
+
+
 _CHILD = r'''
 import json, sys, hashlib
 payload_path = sys.argv[1]
@@ -202,9 +218,23 @@ class HiddenScorer:
     def _signed(self, payload: dict[str, Any]) -> dict[str, Any]:
         """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature."""
         status = "INCONCLUSIVE" if self._signer is None else "SIGNED"
-        signed_payload = {**payload, "signature_status": status}
+        # P0-2: only SIGNED + SCORED + n>0 results are statistically usable.
+        usable = bool(payload.get("usable")) and status == "SIGNED"
+        signed_payload = {**payload, "signature_status": status,
+                          "usable": usable}
         sig = self._signer.sign(signed_payload) if self._signer else ""
         return {**signed_payload, "signature": sig}
+
+    def _failed(
+        self, arm: str, seed: int, task_id: str, generation: int,
+        reason: str,
+    ) -> dict[str, Any]:
+        """P0-2: a failure is NEVER a 0 score. score=None, usable=False."""
+        return self._signed({
+            "score": None, "status": "SCORING_FAILED", "reason": reason,
+            "task_id": str(task_id), "arm": arm, "seed": seed,
+            "generation": generation, "n": 0, "usable": False,
+        })
 
     def score(
         self, *, generation: int, arm: str, seed: int,
@@ -235,7 +265,7 @@ class HiddenScorer:
             proc = subprocess.run(
                 [sys.executable, "-c", _CHILD, str(payload_path)],
                 capture_output=True, text=True, timeout=30,
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                env=_worker_env(),
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"hidden scorer child failed: {proc.stderr[:300]}")
@@ -253,20 +283,49 @@ class HiddenScorer:
 
     def score_bundle(
         self, *, generation: int, arm: str, seed: int,
-        bundle: Any,
+        bundle: Any, receipt: Any | None = None,
+        task: Any | None = None, harness_sha256: str = "",
+        campaign_id: str = "",
     ) -> dict[str, Any]:
-        """P0-E: score a REAL ARR research artifact bundle against the
-        frozen rubric. Never scores self-reported capability numbers.
+        """Score a REAL ARR artifact bundle against its frozen task rubric.
+
+        P0-2 fail-closed contract:
+          * FAILED / INCONCLUSIVE / n==0 results carry score=None and
+            usable=False -- NEVER a 0 that could enter statistics.
+          * When a ResearchExecutionReceipt is supplied (production path) it
+            MUST verify, else the result is SCORING_FAILED.
+          * signature_status != SIGNED => usable=False (no PASS claim).
         """
         if generation != self._terminal:
             raise RuntimeError(
                 f"hidden set only scorable at generation {self._terminal}")
-        # BUGFIX: one query per (arm, seed, TASK). The campaign dispatches
-        # every hidden task to the runner, so keying only by (arm, seed)
-        # made multi-task campaigns crash on the second task.
+        # No signing key -> no trustworthy hidden evaluation at all.
+        if self._signer is None:
+            return self._failed(
+                arm, seed, getattr(bundle, "task_id", ""), generation,
+                "NO_SIGNING_KEY")
         task_id = str(getattr(bundle, "task_id", ""))
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
         bundle_sha = _sha(data)
+        # D/P0-2: validate the execution receipt if one was issued for this
+        # dispatch. A bundle without a valid receipt cannot claim it was
+        # independently executed for THIS (campaign, task, seed, harness).
+        if receipt is not None:
+            _task = task or getattr(receipt, "_task", None)
+            if _task is None:
+                return self._failed(
+                    arm, seed, task_id, generation, "RECEIPT_TASK_MISSING")
+            try:
+                ok = receipt.verify(
+                    self._signer, task=_task, campaign_id=campaign_id,
+                    arm=arm, generation=generation, seed=seed,
+                    harness_sha256=harness_sha256,
+                    bundle_sha256=bundle_sha)
+            except Exception:
+                ok = False
+            if not ok:
+                return self._failed(
+                    arm, seed, task_id, generation, "RECEIPT_INVALID")
         # D: reject unknown/duplicate ids; each task gets its OWN rubric in
         # the worker. Register the query BEFORE scoring (no oracle probing).
         self._register_query(
@@ -286,7 +345,7 @@ class HiddenScorer:
                 [sys.executable, "-c", _CHILD_BUNDLE,
                  str(payload_path), str(self._path)],
                 capture_output=True, text=True, timeout=30,
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                env=_worker_env(),
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 raise RuntimeError(
@@ -299,27 +358,30 @@ class HiddenScorer:
         finally:
             payload_path.unlink(missing_ok=True)
         if out.get("status") == "SCORING_FAILED":
-            return self._signed({
-                "score": 0.0, "status": "SCORING_FAILED",
-                "reason": out.get("reason", "worker failed"),
-                "task_id": task_id, "arm": arm, "seed": seed,
-                "generation": generation,
-            })
+            return self._failed(
+                arm, seed, task_id, generation, out.get("reason", "worker failed"))
         # D: worker returns task/rubric/bundle identity; verify they match.
         if out.get("task_id") != task_id:
-            return self._signed({
-                "score": 0.0, "status": "SCORING_FAILED",
-                "reason": "worker task_id mismatch", "task_id": task_id,
-                "arm": arm, "seed": seed, "generation": generation})
+            return self._failed(
+                arm, seed, task_id, generation, "worker task_id mismatch")
+        n = int(out["n"])
+        if n <= 0:
+            return self._failed(
+                arm, seed, task_id, generation, "NO_SCORABLE_ITEMS")
+        rubric_sha = str(out.get("rubric_sha256", ""))
+        if not rubric_sha:
+            return self._failed(
+                arm, seed, task_id, generation, "EMPTY_RUBRIC_SHA")
         return self._signed({
-            "score": float(out["score"]), "n": int(out["n"]),
+            "score": float(out["score"]), "n": n,
             "status": "SCORED", "arm": arm, "seed": seed,
             "task_id": task_id, "generation": generation,
             "scientific_quality": out["scientific_quality"],
             "structural_integrity": out["structural_integrity"],
             "verdict": out["verdict"],
             "bundle_sha256": out["bundle_sha256"],
-            "rubric_sha256": out["rubric_sha256"],
+            "rubric_sha256": rubric_sha,
+            "usable": True,
         })
 
     def cleanup(self) -> None:
