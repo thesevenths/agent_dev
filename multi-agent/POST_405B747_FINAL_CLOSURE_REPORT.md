@@ -60,11 +60,12 @@ No fake runners. `test_m5_*_real_engine.py` are opt-in (skipped without keys)
 and are not counted as PASS.
 
 ## Manifest (P1-8)
-total tracked 956 = 949 baseline-present + 7 repair-added;
+total tracked 961 = 949 baseline-present + 12 repair-added
+(includes 5 final closure reports);
 baseline 405b747 originally 954 = 949 present + 5 archived
 (archive/temp-scripts-405b747). STATIC_REVIEW 13, EXECUTED 4,
 NOT_REVIEWED 724, NOT_AUDITED 23, DOCUMENTED 164, DATA_ASSET 28.
-manifest SHA-256 `3c7841a582da1b1f4cd8d349f18f750f8094467635561e5c5440a606a1d6c198`
+manifest SHA-256 `f65926ae8bbc2eeecb0293cb17e5ecaace4b854af8d7a04ea4a608ae1a9d921d`
 (sidecar verified). No self-hash inside the manifest.
 
 ## BLOCKED / honest limitations
