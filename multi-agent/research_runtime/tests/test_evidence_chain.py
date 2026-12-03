@@ -10,18 +10,28 @@ from research_runtime.evidence_hash import canonical_bytes
 from research_runtime.evidence_chain import EvidenceChain, EvidenceManifest
 
 
-def _chain(tmp_path, contract="a" * 64):
-    return EvidenceChain(tmp_path / "chain", frozen_contract_sha=contract)
+def _chain(tmp_path, contract="a" * 64, verifier=None):
+    return EvidenceChain(tmp_path / "chain", frozen_contract_sha=contract,
+                         attestation_verifier=verifier)
 
 
 def _fixture(tmp_path):
     c = _chain(tmp_path)
-    raw_path, raw_hash = c.store_raw_data("ev1", {"values": [1.0, 2.0, 3.0]})
+    from research_runtime.execution_record import ExecutionRecorder, ExecutionAttestation, sha as esha
+    from research_runtime.memory import ReceiptSigner
+    rec = ExecutionRecorder("test_recorder", ReceiptSigner(b"test-execution-key-0123456789"))
+    raw_obs = {"values": [1.0, 2.0, 3.0]}
+    att = rec.record(engine_output={"metrics": {"mean": 2.0}},
+                     raw_observations=raw_obs, domain="generic", metrics=["mean"])
+    raw_payload = dict(raw_obs)
+    raw_path, raw_hash = c.store_raw_data("ev1", raw_payload)
     run = {
         "run_id": "run1", "dataset_version": "ds1", "configuration_hash": "cfg1",
         "code_commit": "abc", "engine_version": "eng1",
         "evaluation_version": "contract_v1", "split_hash": "split1",
         "evaluation_contract_sha256": "a" * 64,
+        "execution_attestation": att.payload(),
+        "execution_attestation_signature": att.signature,
         "random_seeds": [1, 2],
     }
     c.record_run(run)
@@ -33,9 +43,12 @@ def _fixture(tmp_path):
         configuration_hash="cfg1", code_commit="abc", engine_version="eng1",
         evaluation_version="contract_v1", random_seeds=(1, 2),
         evaluation_contract_sha256="a" * 64,
+        domain="generic", execution_attestation=att.payload(),
+        raw_observations_sha256=att.raw_observations_sha256,
         metrics={"mean": 2.0}, created_at="2026-01-01T00:00:00Z",
     )
     c.persist_manifest(m)
+    c.attestation_verifier = lambda a, sig: rec.signer.verify(a.payload(), sig)
     return c, m
 
 
@@ -163,3 +176,60 @@ class TestP1ContractBindingAndPathSafety:
         raw["evaluation_contract_sha256"] = ""
         p.write_bytes(canonical_bytes(raw))
         assert not c.verify("ev1").valid
+
+
+class TestBExecutionAttestation:
+    """Directive B: real raw observations, frozen recomputers, attestation."""
+    def _recorder(self):
+        from research_runtime.execution_record import ExecutionRecorder
+        from research_runtime.memory import ReceiptSigner
+        return ExecutionRecorder(
+            "test_rec", ReceiptSigner(b"test-exec-key-0123456789abcdef"))
+
+    def test_altered_metric_with_same_raw_detected(self):
+        from research_runtime.execution_record import ExecutionRecorder
+        from research_runtime.memory import ReceiptSigner
+        rec = self._recorder()
+        raw = {"predictions": [0.1], "targets": [0.0]}  # mse = 0.01
+        att = rec.record(engine_output={"metrics": {"mse": 0.01}},
+                         raw_observations=raw, domain="generic", metrics=["mse"])
+        assert rec.verify(att, raw)
+        from dataclasses import replace as _replace
+        tampered = _replace(att, engine_declared_metrics_sha256="0" * 64)
+        assert not rec.verify(tampered, raw)
+
+    def test_altered_raw_observations_detected(self):
+        rec = self._recorder()
+        raw = {"predictions": [0.1], "targets": [0.0]}
+        att = rec.record(engine_output={"metrics": {"mse": 0.01}},
+                         raw_observations=raw, domain="generic", metrics=["mse"])
+        assert not rec.verify(att, {"predictions": [0.9], "targets": [0.0]})
+
+    def test_forged_engine_dict_cannot_mint_attestation(self):
+        from research_runtime.execution_record import ExecutionAttestation
+        from research_runtime.memory import ReceiptSigner
+        rec = self._recorder()
+        # engine supplies its own run_id / signature -- must not verify
+        forged = ExecutionAttestation(
+            run_id="engine_choice", recorder_id="test_rec",
+            raw_observations_sha256="0" * 64,
+            engine_declared_metrics_sha256="0" * 64,
+            recomputers=(), nonce="x")
+        forged = forged.sign(ReceiptSigner(b"wrong-key-0123456789abcdef"))
+        assert not rec.verify(forged, {"predictions": [0.1], "targets": [0.0]})
+
+    def test_missing_recomputer_is_inconclusive(self):
+        from research_runtime.execution_record import ExecutionRecorder
+        rec = self._recorder()
+        with pytest.raises(KeyError, match="recomputer"):
+            rec.record(engine_output={"metrics": {"unknown_metric": 1.0}},
+                       raw_observations={"values": [1.0]}, domain="generic",
+                       metrics=["unknown_metric"])
+
+    def test_recompute_ignores_engine_metrics_field(self):
+        from research_runtime.evidence_chain import EvidenceChain
+        # raw.metrics says 999 but the raw values say 2.0
+        out = EvidenceChain.recompute_metrics(
+            {"values": [1.0, 2.0, 3.0], "metrics": {"mean": 999.0}},
+            domain="generic", metrics=["mean"])
+        assert out["mean"] == 2.0

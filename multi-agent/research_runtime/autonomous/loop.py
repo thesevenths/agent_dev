@@ -429,9 +429,18 @@ def run_autonomous_research(
     from ..evidence_chain import EvidenceChain
     # P1-4: Runtime-injected frozen contract SHA. NEVER read from `options`
     # (LLM/caller-controlled); use the value captured at run start.
+    from ..execution_record import ExecutionRecorder
+    from ..memory.receipt_signer import signer_from_env_or_none
+    _att_signer = signer_from_env_or_none("ARR_EXECUTION_HMAC_KEY")
+    execution_recorder = ExecutionRecorder(
+        recorder_id=_sha({"workdir": str(root.resolve())})[:16],
+        signer=_att_signer) if _att_signer else None
     evidence_chain = EvidenceChain(
         root / "evidence_chain",
         frozen_contract_sha=frozen_contract_sha_at_creation,
+        attestation_verifier=(
+            (lambda att, sig: execution_recorder.signer.verify(att.payload(), sig))
+            if execution_recorder else None),
     )
     budget_ledger_path = root / "budget_ledger.jsonl"
     budget_ledger: list[dict[str, Any]] = []
@@ -637,9 +646,20 @@ def run_autonomous_research(
                         # Provenance comes from the execution record, not the
                         # caller. The chain's verifier is the ONLY way a
                         # knowledge state may be promoted to SUPPORTED.
+                        # B: no recorder / no raw observations =>
+                        # execution cannot be attested => BLOCKED, never a
+                        # self-certified metric dict.
+                        if execution_recorder is None or \
+                                not p.get("raw_observations"):
+                            raise ValueError(
+                                "execution attestation unavailable: recorder "
+                                "or raw observations missing")
                         manifest = evidence_chain.bind_engine_execution(
                             decision_id=decision.decision_id,
                             engine_output=p,
+                            raw_observations=p["raw_observations"],
+                            recorder=execution_recorder,
+                            domain=str(p.get("domain", "generic")),
                             question_id=str(p.get("question_id", "")),
                             hypothesis_id=str(p.get("hypothesis_id", "")),
                             theory_id=str(p.get("theory_id", "")),
@@ -674,7 +694,7 @@ def run_autonomous_research(
                                 target_state="SUPPORTED")
                         except ValueError:
                             pass  # verification failed -> stays UNDER_TEST
-                    except (ValueError, OSError):
+                    except (ValueError, OSError, KeyError):
                         # chain binding failed -> no trustworthy evidence
                         memory.add(KnowledgeItem(
                             item_id=f"{decision.decision_id}_failure",

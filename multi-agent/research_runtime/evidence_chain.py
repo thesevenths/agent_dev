@@ -44,6 +44,10 @@ class EvidenceManifest:
     evaluation_version: str = ""
     # P1-4: INDEPENDENT contract identity -- NEVER conflated with version.
     evaluation_contract_sha256: str = ""
+    # B: attested execution + domain-bound recomputation.
+    domain: str = "generic"
+    execution_attestation: dict[str, Any] = None  # type: ignore[assignment]
+    raw_observations_sha256: str = ""
     random_seeds: tuple[int, ...] = ()
     metrics: dict[str, float] = None  # type: ignore[assignment]
     metric_recomputation_record: dict[str, Any] = None  # type: ignore[assignment]
@@ -70,6 +74,9 @@ class EvidenceManifest:
             "code_commit": self.code_commit, "engine_version": self.engine_version,
             "evaluation_version": self.evaluation_version,
             "evaluation_contract_sha256": self.evaluation_contract_sha256,
+            "domain": self.domain,
+            "execution_attestation": self.execution_attestation,
+            "raw_observations_sha256": self.raw_observations_sha256,
             "random_seeds": list(self.random_seeds), "metrics": dict(self.metrics),
             "metric_recomputation_record": dict(self.metric_recomputation_record),
             "verification_record": dict(self.verification_record),
@@ -87,7 +94,10 @@ class ChainResult:
 class EvidenceChain:
     """Persist and verify evidence manifests against on-disk artifacts."""
 
-    def __init__(self, root: str | Path, *, frozen_contract_sha: str):
+    def __init__(
+        self, root: str | Path, *, frozen_contract_sha: str,
+        attestation_verifier: Any | None = None,
+    ):
         # P1-4: contract SHA is MANDATORY and runtime-injected. No empty-string
         # default: an unbound chain cannot be constructed at all.
         if not re.fullmatch(r"[0-9a-f]{64}", str(frozen_contract_sha or "")):
@@ -101,6 +111,9 @@ class EvidenceChain:
         for d in (self.manifests_dir, self.raw_dir, self.runs_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.frozen_contract_sha = frozen_contract_sha
+        # B: injected verifier for recorder-signed attestations. Without one,
+        # signature validity is not claimed (structural checks still apply).
+        self.attestation_verifier = attestation_verifier
 
     @staticmethod
     def _safe_id(value: str, label: str) -> str:
@@ -148,6 +161,8 @@ class EvidenceChain:
 
     def bind_engine_execution(
         self, *, decision_id: str, engine_output: dict[str, Any],
+        raw_observations: dict[str, Any],
+        recorder: Any, domain: str = "generic",
         question_id: str = "", hypothesis_id: str = "", theory_id: str = "",
     ) -> EvidenceManifest:
         """Bind a REAL engine output into a verifiable evidence chain.
@@ -170,12 +185,21 @@ class EvidenceChain:
         run_id = self._safe_id(
             str(engine_output.get("run_id") or safe_decision), "run_id")
         evidence_id = f"{safe_decision}_{run_id}"
-        # Raw data is the engine's ACTUAL result, so metrics are recomputable.
-        raw_payload = {
-            "metrics": engine_output["metrics"],
-            "values": engine_output.get("values", ()),
-            "run_id": run_id,
-        }
+        # B: persist ONLY genuine raw observations -- NEVER engine.metrics.
+        # The engine's declared metrics stay in the attestation for mismatch
+        # detection, but cannot certify themselves.
+        if not isinstance(raw_observations, dict) or not raw_observations:
+            raise ValueError(
+                "no raw observations; execution cannot be attested")
+        from .execution_record import sha as _exec_sha
+        declared = engine_output.get("metrics", {}) or {}
+        attestation = recorder.record(
+            engine_output=engine_output, raw_observations=raw_observations,
+            domain=domain, metrics=list(declared.keys()))
+        raw_payload = dict(raw_observations)
+        raw_payload["run_id"] = run_id
+        raw_payload["execution_attestation_sha256"] = _exec_sha(
+            attestation.payload())
         raw_path, raw_hash = self.store_raw_data(evidence_id, raw_payload)
         # The AUTHORITATIVE raw_data_hash is the hash of the bytes we just
         # persisted from the engine's real output -- NOT any hash the caller
@@ -195,6 +219,9 @@ class EvidenceChain:
             "evaluation_version": engine_output["evaluation_version"],
             # P1-4: Runtime-injected, NEVER from engine_output/LLM.
             "evaluation_contract_sha256": self.frozen_contract_sha,
+            # B: recorder-generated identity + attestation, NOT engine-provided.
+            "execution_attestation": attestation.payload(),
+            "execution_attestation_signature": attestation.signature,
             "random_seeds": tuple(engine_output["random_seeds"]),
         })
         manifest = EvidenceManifest(
@@ -211,8 +238,11 @@ class EvidenceChain:
             engine_version=str(engine_output["engine_version"]),
             evaluation_version=str(engine_output["evaluation_version"]),
             evaluation_contract_sha256=self.frozen_contract_sha,
+            domain=domain,
+            execution_attestation=attestation.payload(),
+            raw_observations_sha256=attestation.raw_observations_sha256,
             random_seeds=tuple(engine_output["random_seeds"]),
-            metrics={k: float(v) for k, v in engine_output["metrics"].items()
+            metrics={k: float(v) for k, v in declared.items()
                      if isinstance(v, (int, float))},
             verification_record=engine_output.get("verification_record", {}) or {},
             created_at=str(engine_output.get("created_at", "")),
@@ -263,27 +293,31 @@ class EvidenceChain:
             return None
 
     @staticmethod
-    def recompute_metrics(raw: dict[str, Any]) -> dict[str, float]:
-        """Deterministic recomputation from raw data. Metrics may be supplied
-        as `metrics` or as `values` for simple mean-based metrics."""
-        # Explicit persisted metrics are authoritative when present; raw
-        # `values` are auxiliary samples. Preferring values made every real
-        # engine result (which carries both) fail metric recomputation.
-        metrics = raw.get("metrics")
-        if isinstance(metrics, dict) and metrics:
-            return {k: float(v) for k, v in metrics.items()
-                    if isinstance(v, (int, float)) and math.isfinite(float(v))}
-        values = raw.get("values")
-        if isinstance(values, list) and values:
-            nums = [float(v) for v in values if isinstance(v, (int, float))
-                    and math.isfinite(float(v))]
-            if nums:
-                return {"mean": sum(nums) / len(nums)}
-        metrics = raw.get("metrics")
-        if isinstance(metrics, dict):
-            return {k: float(v) for k, v in metrics.items()
-                    if isinstance(v, (int, float)) and math.isfinite(float(v))}
-        return {}
+    def recompute_metrics(
+        raw: dict[str, Any], domain: str = "generic",
+        metrics: list[str] | None = None,
+    ) -> dict[str, float]:
+        """B: recompute ONLY from raw observations via frozen recomputers.
+
+        An engine-provided `metrics` dict is NEVER read here -- that would be
+        self-attestation. Missing raw observations / recomputer -> no value
+        (INCONCLUSIVE), never a fabricated score.
+        """
+        from .execution_record import REGISTRY
+        names = metrics if metrics is not None else [
+            m for (d, m) in REGISTRY if d == domain]
+        out: dict[str, float] = {}
+        for m in names:
+            r = REGISTRY.get((domain, m))
+            if r is None:
+                continue
+            try:
+                v = r.compute(raw)
+                if math.isfinite(v):
+                    out[m] = v
+            except (TypeError, ValueError, KeyError, ZeroDivisionError):
+                continue
+        return out
 
     def verify(self, evidence_id: str, *, manifest: EvidenceManifest | None = None,
                target_state: str = "SUPPORTED") -> ChainResult:
@@ -349,17 +383,46 @@ class EvidenceChain:
                     list(rec["random_seeds"]) != list(run["random_seeds"]):
                 failed.append("seeds_mismatch")
 
-        # 11: metrics recomputed from raw data.
+        # B: independently attest the execution and recompute metrics from
+        # raw observations using frozen recomputers (never engine.metrics).
         if raw_path.is_file():
             try:
                 raw = json.loads(raw_path.read_bytes())
-                recomputed = self.recompute_metrics(raw)
+                from .execution_record import ExecutionAttestation, sha as _exec_sha
+                att_payload = rec.get("execution_attestation") or {}
+                att = ExecutionAttestation(**att_payload) if att_payload else None
+                run_att = (run or {}).get("execution_attestation") or {}
+                if att is None or not att_payload:
+                    failed.append("execution_attestation_missing")
+                else:
+                    if run_att != att_payload:
+                        failed.append("execution_attestation_run_mismatch")
+                    # Framework-added envelope fields are NOT observations.
+                    pure_raw = {k: v for k, v in raw.items()
+                                if k not in ("run_id",
+                                             "execution_attestation_sha256")}
+                    if _exec_sha(pure_raw) != att.raw_observations_sha256 or \
+                            rec.get("raw_observations_sha256") != \
+                            att.raw_observations_sha256:
+                        failed.append("raw_observations_mismatch")
+                    if self.attestation_verifier is not None and \
+                            not self.attestation_verifier(
+                                att, (run or {}).get(
+                                    "execution_attestation_signature", "")):
+                        failed.append("execution_attestation_signature_invalid")
+                # Recompute ONLY the metrics named in the attestation.
                 claimed = rec.get("metrics", {}) or {}
+                recomputed = self.recompute_metrics(
+                    raw, domain=str(rec.get("domain", "generic")),
+                    metrics=list(claimed.keys()))
                 for k, v in claimed.items():
-                    if k not in recomputed or not math.isclose(
-                            float(v), float(recomputed[k]), rel_tol=1e-6, abs_tol=1e-9):
+                    if k not in recomputed:
+                        failed.append(f"recomputer_missing:{k}")
+                    elif not math.isclose(
+                            float(v), float(recomputed[k]),
+                            rel_tol=1e-6, abs_tol=1e-9):
                         failed.append(f"metric_mismatch:{k}")
-            except (ValueError, OSError):
+            except (ValueError, OSError, TypeError, KeyError):
                 failed.append("raw_data_unparseable")
 
         # 12: relation ids present.

@@ -302,11 +302,13 @@ class TestDiscoveryWiredIntoLoop:
 
 
 class TestEvidenceMemoryWiredIntoLoop:
-    def test_experiment_fact_enters_memory(self, tmp_path):
+    def test_experiment_fact_enters_memory(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_EXECUTION_HMAC_KEY", "test-execution-key-0123456789abcdef")
         """RUN_EXPERIMENT with complete provenance must store ExperimentFact."""
         import hashlib as _h
         engine_payload = {
             "run_id": "real_run_1", "metrics": {"mse": 0.1},
+            "raw_observations": {"predictions": [0.1], "targets": [0.0]}, "domain": "generic",
             "raw_data_hash": "h1", "code_commit": "c1", "dataset_version": "ds1",
             "configuration_hash": "cfg1", "engine_version": "e1",
             "evaluation_version": "ev1", "random_seeds": [1, 2],
@@ -453,9 +455,11 @@ class TestEvidenceChainPromotion:
     def test_real_experiment_can_promote_supported(self, tmp_path, monkeypatch):
         """A real engine run with complete provenance must reach SUPPORTED
         through EvidenceValidator -- not stay UNDER_TEST forever."""
+        monkeypatch.setenv("ARR_EXECUTION_HMAC_KEY", "test-execution-key-0123456789abcdef")
         from research_runtime.evidence_hash import seal_with_hash, canonical_bytes
         eng = {
-            "run_id": "real_run", "metrics": {"mse": 0.1},
+            "run_id": "real_run", "metrics": {"mse": 0.01},
+            "raw_observations": {"predictions": [0.1], "targets": [0.0]}, "domain": "generic",
             "raw_data_hash": "declared_wrong_hash",  # audit hint, NOT authoritative
             "code_commit": "c1", "dataset_version": "ds1",
             "configuration_hash": "cfg1", "engine_version": "e1",
