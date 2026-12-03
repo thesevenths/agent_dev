@@ -599,12 +599,22 @@ def run_research_task(task: ResearchTask, *,
         # M6.1: carry the FULL real hypothesis content (predicted effects,
         # falsification criteria) so trajectories can be independently graded
         # from recorded output rather than a re-derived probe.
+        # I: restore the canonical content hash on EVERY reconstructed
+        # hypothesis and verify the stored hash actually matches its content.
+        from .research_store import hypothesis_sha256
         _full = []
         for _h in hids:
             _stored = svc.stores.hypotheses.get(_h)
             if _stored is not None:
                 _payload = dict(_stored.hypothesis)
                 _payload.setdefault("hypothesis_id", _h)
+                # Canonical hash MUST equal the immutable stored version id.
+                if hypothesis_sha256(_payload) != _stored.content_sha256:
+                    raise RuntimeError(
+                        f"hypothesis {_h} content drifted from its stored hash; "
+                        "refusing to emit an unverifiable hypothesis")
+                _payload["content_sha256"] = _stored.content_sha256
+                _payload["version"] = _stored.version
                 _full.append(_payload)
         if _full:
             result.hypotheses = _full
@@ -617,6 +627,17 @@ def run_research_task(task: ResearchTask, *,
         # M6.1: persist the REAL deterministic-Critic decisions (passed/errors)
         # into the TaskResult provenance so a trajectory can be independently
         # graded. This is recorded output, NOT a candidate-supplied score.
+        # I: the Critic review must reference the SAME immutable hypothesis
+        # hash that is emitted in TaskResult.hypotheses.
+        _review_by_h = {r.get("hypothesis_id"): r
+                        for r in reviewed.get("reviews", [])}
+        _emitted_by_h = {h.get("hypothesis_id"): h for h in result.hypotheses}
+        for _hid, _rev in _review_by_h.items():
+            _emitted = _emitted_by_h.get(_hid)
+            if _emitted is None or \
+                    _rev.get("hypothesis_sha256") != _emitted.get("content_sha256"):
+                raise RuntimeError(
+                    f"critic review hash mismatch for {_hid}; refusing to emit")
         result.provenance["critic_reviews"] = reviewed.get("reviews", [])
         result.provenance["critic_strategy_factory"] = (
             "injected" if hypothesis_manager_factory is not None else "default")
