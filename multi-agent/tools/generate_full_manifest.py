@@ -166,6 +166,25 @@ def main() -> None:
     repair_count = len(entries) - baseline_count
     payload = {
         "baseline_commit": BASELINE,
+        # P1-8: reconcile the 949/954 counts explicitly. 949 was the count at
+        # the EARLIER c744396a baseline; the directive baseline 405b747 already
+        # contains 5 files added after c744396a, hence 954 here.
+        "baseline_lineage": {
+            "earlier_baseline": "c744396abf33d61fa2ad6a417ddaf94d677c3d95",
+            "earlier_baseline_file_count": 949,
+            "directive_baseline": BASELINE,
+            "directive_baseline_file_count": 954,
+            "reason": ("405b747 already includes 5 files added after "
+                       "c744396a; counts are not contradictory"),
+            "archived_from_baseline": 5,
+            "archive_branch": "archive/temp-scripts-405b747",
+            "archived_note": ("5 temp scripts/artifacts present at 405b747 "
+                              "were moved to archive/temp-scripts-405b747 on "
+                              "the fix branch; hence baseline_file_count "
+                              "counts 949 still-present baseline files; "
+                              "954 = 949 present + 5 archived; current "
+                              "tracked = 949 + repair_added"),
+        },
         "baseline_tree_sha256": git("rev-parse", f"{BASELINE}^{{tree}}"),
         "repair_head_commit": repair_head,
         "generated_at": datetime.now(timezone.utc).isoformat(),

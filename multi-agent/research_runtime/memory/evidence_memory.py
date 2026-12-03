@@ -294,9 +294,64 @@ class EvidenceValidator:
 class EvidenceMemory:
     """Writes complete experiment facts into the unified ResearchMemoryStore."""
 
-    def __init__(self, store: ResearchMemoryStore, validator: EvidenceValidator | None = None):
+    def __init__(self, store: ResearchMemoryStore, validator: EvidenceValidator | None = None,
+                 execution_verifier: Any | None = None):
         self.store = store
         self.validator = validator or EvidenceValidator()
+        # P1-7: verifier(run_id) -> real execution record dict or None.
+        # Without it, seed_run_ids are UNVERIFIED and no memory can be
+        # promoted to a verified state on their strength alone.
+        self.execution_verifier = execution_verifier
+
+    def verify_seed_execution(
+        self, fact: ExperimentFact,
+    ) -> dict[str, Any]:
+        """P1-7: EVERY seed_run_id must resolve to a REAL, matching execution.
+
+        Verifies run existence, seed/experiment/raw-hash/engine identity,
+        attestation validity and raw-data re-verifiability. No partial
+        evidence may yield VERIFIED.
+        """
+        result: dict[str, Any] = {
+            "verified": False, "checked": 0,
+            "status": "NOT_AVAILABLE", "per_seed": {}, "reasons": []}
+        if self.execution_verifier is None or not fact.seed_run_ids:
+            result["reasons"].append("no independent execution verifier / seed bindings")
+            return result
+        for seed in fact.random_seeds:
+            run_id = str(fact.seed_run_ids.get(seed, ""))
+            if not run_id:
+                result["reasons"].append(f"seed {seed}: no run_id binding")
+                continue
+            try:
+                record = self.execution_verifier(run_id)
+            except Exception as exc:
+                record = None
+                result["reasons"].append(f"seed {seed}: verifier error {str(exc)[:80]}")
+            result["checked"] += 1
+            if not isinstance(record, dict):
+                result["reasons"].append(f"seed {seed}: run_id {run_id} not found")
+                continue
+            ok = (
+                str(record.get("seed", "")) == str(seed)
+                and str(record.get("experiment_id", "")) == str(fact.experiment_id)
+                and str(record.get("raw_data_hash", "")) == str(fact.raw_data_hash)
+                and (not fact.engine_version or
+                     str(record.get("engine_version", "")) == str(fact.engine_version))
+                and bool(record.get("execution_attestation_valid"))
+                and bool(record.get("raw_reverifiable"))
+            )
+            result["per_seed"][str(seed)] = {"run_id": run_id, "ok": ok}
+            if not ok:
+                result["reasons"].append(f"seed {seed}: execution record mismatch")
+        # VERIFIED requires ALL seeds bound and all checks passing.
+        passed = (result["checked"] == len(fact.random_seeds)
+                  and bool(result["per_seed"])
+                  and all(x["ok"] for x in result["per_seed"].values())
+                  and not result["reasons"])
+        result["verified"] = passed
+        result["status"] = "VERIFIED" if passed else "UNVERIFIED"
+        return result
 
     @staticmethod
     def _validate_seed_bindings(fact: ExperimentFact) -> None:
@@ -333,7 +388,16 @@ class EvidenceMemory:
         if not fact.is_complete():
             raise ValueError("incomplete ExperimentFact cannot enter memory")
         self._validate_seed_bindings(fact)
+        # P1-7: verify every seed's execution record. This does NOT upgrade
+        # state by itself; it only records an independent, machine-checkable
+        # verification result that the validator may require.
+        seed_execution = self.verify_seed_execution(fact)
         prov = fact.to_provenance()
+        if seed_execution["status"] != "NOT_AVAILABLE":
+            object.__setattr__(
+                prov, "verification_record",
+                {**(prov.verification_record or {}),
+                 "seed_execution_verification": seed_execution})
         item = KnowledgeItem(
             item_id=f"exp_{fact.experiment_id}_{_sha(fact.to_dict())[:8]}",
             entity_kind="ExperimentResult",

@@ -1088,6 +1088,9 @@ class TestP1LedgerEventStateMachine:
         from research_runtime.rsi.query_ledger import SCORED
         l = self._ledger(tmp_path)
         self._reserve(l)
+        l.worker_started(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id="t", seed=1,
+                         worker_version="v1")
         l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
                    arm="A", task_id="t", seed=1, bundle_sha256="b",
                    rubric_sha256="r", result_sha256="res", worker_version="v",
@@ -1102,6 +1105,9 @@ class TestP1LedgerEventStateMachine:
         from research_runtime.rsi.query_ledger import SCORED
         l = self._ledger(tmp_path)
         self._reserve(l)
+        l.worker_started(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id="t", seed=1,
+                         worker_version="v1")
         l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
                    arm="A", task_id="t", seed=1, bundle_sha256="b",
                    rubric_sha256="r", result_sha256="res", worker_version="v",
@@ -1403,3 +1409,164 @@ class TestP0ScientificEligibilityGate:
             evaluator=lambda t, h, s: 0.1)
         assert r.verdicts["SCIENTIFIC_CAPABILITY"] == "INCONCLUSIVE"
         assert r.statistical_report["scientific_eligibility"]["eligible_n"] == 0
+
+
+class TestP1RealStudentT:
+    """N14/N15: real Student-t critical values + duplicate sample rejection."""
+    def test_N14_student_t_benchmarks(self):
+        from research_runtime.evolution.statistics import student_t_crit_two_sided
+        # Independent reference values (standard Student-t two-sided table).
+        benchmarks = [
+            (2, 0.05, 4.302653), (2, 0.0166667, 7.648796),
+            (4, 0.05, 2.776445), (9, 0.05, 2.262157),
+            (19, 0.05, 2.093024),
+        ]
+        for df, alpha, expected in benchmarks:
+            got = student_t_crit_two_sided(alpha=alpha, df=df)
+            assert abs(got - expected) < 2e-4, (df, alpha, got, expected)
+
+    def test_gate_uses_real_t_not_normal(self):
+        samples = [PairedSample(task_id=f"t{i}", seed=1,
+                                baseline_score=0.1, candidate_score=0.5)
+                   for i in range(3)]
+        g = paired_promotion_gate(
+            samples, mme=0.0, min_seeds=1, group_by_task=True,
+            min_tasks=3, alpha=0.05)
+        # df=2, alpha=0.05 -> 4.302653, NOT 1.96
+        assert abs(g.t_critical - 4.302653) < 2e-4
+        assert g.df == 2 and g.n_tasks == 3
+
+    def test_N15_duplicate_task_seed_rejected(self):
+        samples = [
+            PairedSample(task_id="t1", seed=1, baseline_score=0.0,
+                         candidate_score=1.0),
+            PairedSample(task_id="t1", seed=1, baseline_score=0.0,
+                         candidate_score=1.0),
+        ]
+        g = paired_promotion_gate(
+            samples, mme=0.1, min_seeds=1, group_by_task=True,
+            min_tasks=3, alpha=0.05)
+        assert g.decision == "INSUFFICIENT_POWER"
+        assert "duplicate paired sample" in g.reason
+
+    def test_same_seed_different_tasks_allowed(self):
+        samples = [PairedSample(task_id=f"t{i}", seed=1,
+                                baseline_score=0.0, candidate_score=1.0)
+                   for i in range(3)]
+        g = paired_promotion_gate(
+            samples, mme=0.1, min_seeds=1, group_by_task=True,
+            min_tasks=3, alpha=0.05)
+        assert "duplicate paired sample" not in g.reason
+
+    def test_serialized_gate_has_recomputation_fields(self):
+        samples = [PairedSample(task_id=f"t{i}", seed=1,
+                                baseline_score=0.0, candidate_score=1.0)
+                   for i in range(3)]
+        d = paired_promotion_gate(
+            samples, mme=0.1, min_seeds=1, group_by_task=True,
+            min_tasks=3, alpha=0.0166667).to_dict()
+        for k in ("alpha", "df", "t_critical", "standard_error",
+                  "n_tasks", "n_seeds", "multiplicity_method", "samples"):
+            assert k in d
+        assert abs(d["t_critical"] - 7.648796) < 2e-4
+
+
+class TestP1LedgerFSMClosure:
+    """N11-N13: legal transitions, unsigned semantics, no post-terminal append."""
+    def _ledger(self, tmp_path):
+        from research_runtime.rsi.query_ledger import QueryLedger
+        from research_runtime.memory import ReceiptSigner
+        return QueryLedger(tmp_path / "fsm2.sqlite",
+                           signer=ReceiptSigner(b"test-hidden-key-0123456789abcdef"))
+
+    def _reserve(self, l, tid="t", seed=1):
+        return l.reserve(campaign_id="c", hidden_set_sha256="h",
+                         generation=1, arm="A", task_id=tid, seed=seed,
+                         bundle_sha256="b")
+
+    def _start(self, l, tid="t", seed=1):
+        return l.worker_started(campaign_id="c", hidden_set_sha256="h",
+                                generation=1, arm="A", task_id=tid, seed=seed,
+                                worker_version="v")
+
+    def test_N11_worker_started_without_reservation_fails(self, tmp_path):
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        with pytest.raises(ValueError, match="without QUERY_RESERVED"):
+            self._start(l)
+
+    def test_finalize_without_worker_started_fails(self, tmp_path):
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        with pytest.raises(ValueError, match="illegal transition"):
+            l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                       arm="A", task_id="t", seed=1, bundle_sha256="b",
+                       rubric_sha256="r", result_sha256="res",
+                       worker_version="v", result_signature="s",
+                       score_status=SCORED, signed=True)
+
+    def test_N12_unsigned_result_not_marked_signed(self, tmp_path):
+        from research_runtime.rsi.query_ledger import (
+            INCONCLUSIVE, UNSIGNED_RESULT_PERSISTED)
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        self._start(l)
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res",
+                   worker_version="v", result_signature="",
+                   score_status=INCONCLUSIVE, signed=False)
+        states = [e.state for e in l.events_for(
+            campaign_id="c", hidden_set_sha256="h", generation=1,
+            arm="A", task_id="t", seed=1)]
+        assert UNSIGNED_RESULT_PERSISTED in states
+        assert "SIGNED_RESULT_PERSISTED" not in states
+        assert l.verify_chain()
+
+    def test_scoring_failed_uses_failed_terminal(self, tmp_path):
+        from research_runtime.rsi.query_ledger import (
+            SCORING_FAILED, FAILED_RESULT_PERSISTED)
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        self._start(l)
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="", result_sha256="res",
+                   worker_version="v", result_signature="",
+                   score_status=SCORING_FAILED, signed=False)
+        states = [e.state for e in l.events_for(
+            campaign_id="c", hidden_set_sha256="h", generation=1,
+            arm="A", task_id="t", seed=1)]
+        assert FAILED_RESULT_PERSISTED in states
+
+    def test_N13_duplicate_finalize_fails(self, tmp_path):
+        from research_runtime.rsi.query_ledger import SCORED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        self._start(l)
+        kw = dict(campaign_id="c", hidden_set_sha256="h", generation=1,
+                  arm="A", task_id="t", seed=1, bundle_sha256="b",
+                  rubric_sha256="r", result_sha256="res",
+                  worker_version="v", result_signature="s",
+                  score_status=SCORED, signed=True)
+        l.finalize(**kw)
+        with pytest.raises(ValueError, match="illegal transition"):
+            l.finalize(**kw)
+
+    def test_N11b_verify_chain_rejects_illegal_order(self, tmp_path):
+        import sqlite3
+        from research_runtime.rsi.query_ledger import SCORED, WORKER_STARTED
+        l = self._ledger(tmp_path)
+        self._reserve(l)
+        self._start(l)
+        l.finalize(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", result_sha256="res",
+                   worker_version="v", result_signature="s",
+                   score_status=SCORED, signed=True)
+        assert l.verify_chain()
+        conn = sqlite3.connect(tmp_path / "fsm2.sqlite")
+        conn.execute("UPDATE events SET state=? WHERE seq=2", (SCORED,))
+        conn.commit()
+        assert not l.verify_chain()  # RESERVED -> SCORED illegal

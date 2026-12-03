@@ -417,7 +417,9 @@ class HiddenScorer:
                     score_status=(result.get("status") if result.get("status")
                                   in ("SCORED", "INCONCLUSIVE", "SCORING_FAILED")
                                   else "SCORING_FAILED"),
-                    signed=(result.get("signature_status") == "SIGNED"))
+                    # P1-3: a failed scoring is NEVER a signed successful result.
+                    signed=(result.get("signature_status") == "SIGNED"
+                            and result.get("status") != "SCORING_FAILED"))
             except Exception as exc:
                 # Ledger finalization failure => result is NOT usable.
                 result["usable"] = False

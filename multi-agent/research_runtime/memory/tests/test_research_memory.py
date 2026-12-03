@@ -367,3 +367,65 @@ class TestP1SeedBindingRealPath:
             code_commit="cc", random_seeds=(1, 2, 3), uncertainty={"mse": 0.1})
         with pytest.raises(ValueError, match="seed_run_ids"):
             mem.record_experiment(fact)
+
+
+class TestP1SeedExecutionVerification:
+    """N16-N18: seed_run_id must map to a REAL, matching execution record."""
+    def _fact(self, seed_run_ids=None):
+        from research_runtime.memory import ExperimentFact
+        return ExperimentFact(
+            experiment_id="exp1", raw_data_hash="raw1", configuration_hash="c",
+            dataset_version="d", engine_version="eng1", evaluation_version="v",
+            code_commit="cc", random_seeds=(1, 2, 3),
+            seed_run_ids=seed_run_ids or {1: "r1", 2: "r2", 3: "r3"},
+            uncertainty={"mse": 0.1})
+
+    def _memory(self, records, tmp_path):
+        from research_runtime.memory import EvidenceMemory, EvidenceValidator, ResearchMemoryStore
+        return EvidenceMemory(
+            ResearchMemoryStore(tmp_path / "seedexec.jsonl"),
+            EvidenceValidator(), execution_verifier=lambda rid: records.get(rid))
+
+    def _record(self, seed, **overrides):
+        r = {"seed": seed, "experiment_id": "exp1", "raw_data_hash": "raw1",
+             "engine_version": "eng1", "execution_attestation_valid": True,
+             "raw_reverifiable": True}
+        r.update(overrides)
+        return r
+
+    def test_N16_fabricated_run_id_not_verified(self, tmp_path):
+        mem = self._memory({}, tmp_path)  # verifier finds no run
+        r = mem.verify_seed_execution(self._fact())
+        assert not r["verified"] and r["status"] == "UNVERIFIED"
+
+    def test_N17_seed_mismatch_not_verified(self, tmp_path):
+        mem = self._memory({"r1": self._record(999), "r2": self._record(2),
+                            "r3": self._record(3)}, tmp_path)
+        r = mem.verify_seed_execution(self._fact())
+        assert not r["verified"]
+        assert any("seed 1" in x for x in r["reasons"])
+
+    def test_N18_partial_seed_evidence_not_verified(self, tmp_path):
+        mem = self._memory({"r1": self._record(1), "r2": self._record(2)},
+                           tmp_path)  # r3 missing
+        r = mem.verify_seed_execution(self._fact())
+        assert not r["verified"]
+
+    def test_raw_hash_mismatch_not_verified(self, tmp_path):
+        mem = self._memory({"r1": self._record(1, raw_data_hash="WRONG"),
+                            "r2": self._record(2), "r3": self._record(3)},
+                           tmp_path)
+        assert not mem.verify_seed_execution(self._fact())["verified"]
+
+    def test_invalid_attestation_not_verified(self, tmp_path):
+        mem = self._memory({"r1": self._record(1, execution_attestation_valid=False),
+                            "r2": self._record(2), "r3": self._record(3)},
+                           tmp_path)
+        assert not mem.verify_seed_execution(self._fact())["verified"]
+
+    def test_all_seeds_verified(self, tmp_path):
+        mem = self._memory({f"r{i}": self._record(i) for i in (1, 2, 3)},
+                           tmp_path)
+        r = mem.verify_seed_execution(self._fact())
+        assert r["verified"] and r["status"] == "VERIFIED"
+        assert r["checked"] == 3
