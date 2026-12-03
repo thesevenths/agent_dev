@@ -83,7 +83,7 @@ class PairedResult:
 def paired_promotion_gate(
     samples: list[PairedSample], *, mme: float = 0.10,
     min_seeds: int = 3, group_by_task: bool = False,
-    alpha: float = 0.05,
+    alpha: float = 0.05, min_tasks: int | None = None,
 ) -> PairedResult:
     """One decision from paired evidence. No single-seed promotion.
 
@@ -91,9 +91,23 @@ def paired_promotion_gate(
     repeated measurements of the SAME task, so per-task deltas are averaged
     first and ``n`` is the number of independent tasks, never the number of
     (task, seed) pairs. A task measured on fewer than ``min_seeds`` seeds is
-    not a valid unit and is excluded. The default keeps the historical
-    per-pair semantics for API compatibility; production callers must opt in.
+    not a valid unit and is excluded.
+
+    P1-4: ``alpha`` is strictly validated; a Bonferroni-corrected alpha below
+    0.001 is OUT OF IMPLEMENTATION SUPPORT and yields an explicit
+    INSUFFICIENT_POWER (BLOCKED) result -- never a widened threshold.
+    ``min_tasks`` is an independent-task lower bound (never seeds).
     """
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) \
+            or not (0 < float(alpha) <= 0.05):
+        raise ValueError("alpha must be in (0, 0.05]; no silent clamp")
+    if alpha < 0.001:
+        return PairedResult(
+            n=0, mean_delta=0.0, ci95_low=0.0, ci95_high=0.0,
+            mme=mme, min_seeds=min_seeds, regressions=0,
+            decision="INSUFFICIENT_POWER",
+            reason=(f"corrected alpha={alpha:.6g} < 0.001 is outside the "
+                    "supported critical-value range; statistical gate BLOCKED"))
     if group_by_task:
         per_task: dict[str, list[float]] = {}
         for s in samples:
@@ -105,14 +119,19 @@ def paired_promotion_gate(
         deltas = [s.delta for s in samples]
         dropped = 0
     n = len(deltas)
-    if n < min_seeds:
+    # P1-4: the unit-count lower bound is TASKS (independent units), never
+    # seeds. min_seeds is applied per-task above, not to n here.
+    required_units = min_tasks if (group_by_task and min_tasks is not None) \
+        else min_seeds
+    if n < required_units:
         extra = (f" ({dropped} task(s) had < {min_seeds} seeds)"
                  if dropped else "")
         return PairedResult(
             n=n, mean_delta=_mean(deltas),
             ci95_low=0.0, ci95_high=0.0, mme=mme, min_seeds=min_seeds,
             regressions=0, decision="INSUFFICIENT_POWER",
-            reason=f"n={n} independent units < min_seeds={min_seeds}{extra}")
+            reason=(f"n={n} independent units < required={required_units}"
+                    f"{extra}"))
 
     mean = _mean(deltas)
     std = _sample_std(deltas)

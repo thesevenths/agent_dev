@@ -67,10 +67,24 @@ class CampaignConfig:
             object.__setattr__(self, "terminal_generation", self.generations - 1)
         if not self.seeds:
             raise ValueError("at least one seed required")
+        # P1-4: seeds must be UNIQUE -- a repeated seed is not an independent
+        # repeat and cannot be counted twice.
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ValueError("duplicate seeds are not allowed")
         if self.generations < 3:
             raise ValueError("directive requires >=3 generations")
+        # P1-4: hard lower bounds. No config can turn a single-task/seed
+        # study into a PASS.
+        if self.min_tasks < 3:
+            raise ValueError("min_tasks must be >= 3 (independent tasks)")
+        if self.min_seeds < 3:
+            raise ValueError("min_seeds must be >= 3 (repeats per task)")
         if self.min_seeds > len(self.seeds):
             raise ValueError("min_seeds cannot exceed available seeds")
+        # P1-4: alpha strictly validated -- no silent truncation/defaulting.
+        if isinstance(self.alpha, bool) or not isinstance(self.alpha, (int, float)) \
+                or not (0 < float(self.alpha) <= 0.05):
+            raise ValueError("alpha must be in (0, 0.05]; no silent clamp")
         for arm in self.arms:
             if arm not in ARM_NAMES:
                 raise ValueError(f"unknown arm {arm!r}")
@@ -124,6 +138,7 @@ class RSICampaignResult:
                 "seeds": list(self.config.seeds),
                 "budget_per_generation": self.config.budget_per_generation,
                 "mme": self.config.mme, "min_seeds": self.config.min_seeds,
+                "min_tasks": self.config.min_tasks, "alpha": self.config.alpha,
                 "terminal_generation": self.config.terminal_generation,
                 "arms": list(self.config.arms),
             },
@@ -134,8 +149,28 @@ class RSICampaignResult:
             "strategy_promotions": self.strategy_promotions,
             "improver_versions": self.improver_versions,
             "hidden_access_ledger": self.hidden_access_ledger,
+            # P1-5: full statistical audit trail must survive serialization.
+            "statistical_report": self.statistical_report,
+            "preregistration": self.statistical_report.get("preregistration", {}),
             "artifact_dir": self.artifact_dir,
         }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "RSICampaignResult":
+        """P1-5: round-trip reconstruction of statistical inputs + verdicts."""
+        cfg_d = dict(d["config"])
+        cfg = CampaignConfig(**cfg_d)
+        result = cls(config=cfg)
+        result.records = [GenerationRecord(**r) for r in d.get("records", [])]
+        result.hidden_test_sha = d.get("hidden_test_sha", "")
+        result.verdicts = dict(d.get("verdicts", {}))
+        result.paired_results = list(d.get("paired_results", []))
+        result.strategy_promotions = list(d.get("strategy_promotions", []))
+        result.improver_versions = dict(d.get("improver_versions", {}))
+        result.hidden_access_ledger = list(d.get("hidden_access_ledger", []))
+        result.statistical_report = dict(d.get("statistical_report", {}))
+        result.artifact_dir = d.get("artifact_dir", "")
+        return result
 
 
 class _HiddenHolder:
@@ -357,7 +392,8 @@ def run_recursive_harness_rsi_campaign(
                 # per task first so n is the number of INDEPENDENT tasks.
                 gate = paired_promotion_gate(
                     samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
-                    group_by_task=True)
+                    group_by_task=True, alpha=cfg.alpha,
+                    min_tasks=cfg.min_tasks)
             result.paired_results.append({
                 "arm": arm, "generation": gen, **gate.to_dict(),
                 "distinct_seeds": len(distinct_seeds),
@@ -447,7 +483,8 @@ def run_recursive_harness_rsi_campaign(
                         # the child improver's unseen-task evaluation.
                         child_gate = paired_promotion_gate(
                             child_samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
-                            group_by_task=True)
+                            group_by_task=True, alpha=cfg.alpha,
+                            min_tasks=cfg.min_tasks)
                     n_effective = sum(
                         1 for s in child_samples if s.delta > 0)
                     child_eval = StrategyEvaluation(
@@ -729,7 +766,8 @@ def run_recursive_harness_rsi_campaign(
         corrected_alpha = cfg.alpha / n_arms
         final_gate = paired_promotion_gate(
             samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
-            group_by_task=True, alpha=corrected_alpha)
+            group_by_task=True, alpha=corrected_alpha,
+            min_tasks=cfg.min_tasks)
         multiplicity_note = (
             f"bonferroni alpha={corrected_alpha:.4g} applied in paired gate"
             if n_arms > 1 else "")
@@ -802,7 +840,9 @@ def run_recursive_harness_rsi_campaign(
             # G-1: group by independent task, not seed.
             causal = paired_promotion_gate(
                 causal_samples, mme=cfg.mme, min_seeds=cfg.min_seeds,
-                group_by_task=True)
+                group_by_task=True,
+                alpha=cfg.alpha / max(1, len(cfg.arms) - 1),
+                min_tasks=cfg.min_tasks)
         result.verdicts["RECURSIVE_VS_HARNESS_CAUSAL"] = causal.decision
         result.verdicts["RECURSIVE_IMPROVER_IMPROVEMENT"] = (
             "PASS" if causal.decision == "PROMOTE" else "INCONCLUSIVE")

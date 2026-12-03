@@ -775,7 +775,7 @@ class TestP1NoKeyFailsClosed:
         monkeypatch.delenv("ARR_HIDDEN_HMAC_KEY", raising=False)
         from research_runtime.rsi import CampaignConfig
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
-        cfg = CampaignConfig(seeds=(1,), terminal_generation=1, min_seeds=1, mme=0.01)
+        cfg = CampaignConfig(seeds=(1, 2, 3), terminal_generation=1, min_seeds=3, min_tasks=3, mme=0.01)
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path, config=cfg, baseline_harness={"h": 1},
             evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
@@ -896,7 +896,7 @@ class TestFMultiTaskStatistics:
         r = run_recursive_harness_rsi_campaign(
             root=tmp_path, config=CampaignConfig(
                 generations=3, terminal_generation=2,
-                seeds=(1, 2, 3), min_seeds=3, min_tasks=2),
+                seeds=(1, 2, 3), min_seeds=3, min_tasks=3),
             baseline_harness={"h": 1},
             evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
             hidden_tasks=tasks, evaluator=lambda t, h, s: 0.1,
@@ -1134,3 +1134,73 @@ class TestP1LedgerEventStateMachine:
         l = QueryLedger(tmp_path / "nosign.sqlite")
         with pytest.raises(RuntimeError, match="signing key"):
             self._reserve(l)
+
+
+class TestP1StatisticalGateBounds:
+    def test_min_tasks_1_rejected(self):
+        from research_runtime.rsi import CampaignConfig
+        with pytest.raises(ValueError, match="min_tasks"):
+            CampaignConfig(min_tasks=1)
+
+    def test_min_seeds_1_rejected(self):
+        from research_runtime.rsi import CampaignConfig
+        with pytest.raises(ValueError, match="min_seeds"):
+            CampaignConfig(min_seeds=1)
+
+    def test_duplicate_seeds_rejected(self):
+        from research_runtime.rsi import CampaignConfig
+        with pytest.raises(ValueError, match="duplicate seeds"):
+            CampaignConfig(seeds=(1, 2, 2))
+
+    @pytest.mark.parametrize("alpha", [0, -0.1, 0.06, 1.0])
+    def test_alpha_out_of_range_rejected(self, alpha):
+        from research_runtime.rsi import CampaignConfig
+        with pytest.raises(ValueError, match="alpha"):
+            CampaignConfig(alpha=alpha)
+
+    def test_bonferroni_alpha_below_001_is_blocked(self):
+        gate = paired_promotion_gate(
+            [PairedSample(task_id="t", seed=s, baseline_score=0.1,
+                          candidate_score=0.5) for s in range(3)],
+            mme=0.1, min_seeds=3, group_by_task=True,
+            min_tasks=3, alpha=0.0005)
+        assert gate.decision == "INSUFFICIENT_POWER"
+        assert "BLOCKED" in gate.reason
+
+    def test_one_task_many_seeds_not_promoted(self):
+        gate = paired_promotion_gate(
+            [PairedSample(task_id="only", seed=s, baseline_score=0.0,
+                          candidate_score=1.0) for s in range(20)],
+            mme=0.1, min_seeds=3, group_by_task=True,
+            min_tasks=3, alpha=0.05)
+        assert gate.decision == "INSUFFICIENT_POWER"
+
+    def test_multiple_tasks_some_seed_insufficient_excluded(self):
+        samples = ([PairedSample(task_id="a", seed=s, baseline_score=0.0,
+                                 candidate_score=1.0) for s in range(3)]
+                   + [PairedSample(task_id="b", seed=1, baseline_score=0.0,
+                                   candidate_score=1.0)])
+        gate = paired_promotion_gate(
+            samples, mme=0.1, min_seeds=3, group_by_task=True,
+            min_tasks=3, alpha=0.05)
+        assert gate.n == 1  # only task 'a' has >=3 seeds
+        assert gate.decision == "INSUFFICIENT_POWER"
+
+    def test_result_round_trip_preserves_statistics(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "rt-key-0123456789abcdef")
+        import json
+        from research_runtime.rsi import CampaignConfig
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=CampaignConfig(
+                generations=3, terminal_generation=2, seeds=(1, 2, 3),
+                min_seeds=3, min_tasks=3, alpha=0.05),
+            baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=[{"id": "h1", "metric": "x", "threshold": 0.5}],
+            evaluator=lambda t, h, s: 0.1)
+        d = json.loads(json.dumps(r.to_dict()))
+        r2 = type(r).from_dict(d)
+        assert r2.config.min_tasks == 3 and r2.config.alpha == 0.05
+        assert r2.statistical_report == r.statistical_report
+        assert r2.verdicts == r.verdicts
+        assert [x.to_dict() for x in r2.records] == [x.to_dict() for x in r.records]
