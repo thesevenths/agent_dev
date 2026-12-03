@@ -443,7 +443,7 @@ class TestP0CIntegration:
                       capability_scores=CapabilityScores(scores={"overall": 0.8}))
         assert out["score"] == 1.0  # 0.8 >= threshold 0.5
         assert len(out["signature"]) == 64
-        with pytest.raises(RuntimeError, match="already queried"):
+        with pytest.raises(RuntimeError, match="already consumed"):
             s.score(generation=2, arm="A", seed=1,
                     capability_scores=CapabilityScores(scores={"overall": 0.9}))
         with pytest.raises(RuntimeError, match="only scorable"):
@@ -676,7 +676,7 @@ class TestP1HiddenIdentityAndQueryRegistry:
                 capability_scores=CapabilityScores(scores={"overall": 0.8}),
                 task_id="h1")
         # Same (gen, arm, task, seed) via score_bundle() must be rejected.
-        with pytest.raises(RuntimeError, match="already queried"):
+        with pytest.raises(RuntimeError, match="already consumed"):
             s.score_bundle(generation=1, arm="A", seed=7,
                 bundle=ResearchArtifactBundle(task_id="h1", question="q"))
         s.cleanup()
@@ -725,14 +725,14 @@ class TestP1ProductionEnvelopeAndLedger:
             evaluator=lambda tasks, h, s: 0.5,
             hidden_arr_runner=runner)
         assert r.hidden_test_sha
-        assert (tmp_path / "hidden_query_ledger.jsonl").exists()
+        assert (tmp_path / "hidden_query_ledger.sqlite").exists()
         # the runner got the framework-issued task id from the prompt
 
     def test_ledger_persists_across_scorer_instances(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "campaign-hidden-key-0123456789")
         from research_runtime.rsi.hidden_scorer import HiddenScorer
         from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
-        ledger = tmp_path / "shared_ledger.jsonl"
+        ledger = tmp_path / "shared_ledger.sqlite"
         s1 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
                           ledger_path=ledger)
         b = ResearchArtifactBundle(task_id="h1", question="q", analysis=[{"x": 1}])
@@ -740,7 +740,7 @@ class TestP1ProductionEnvelopeAndLedger:
         # New instance, SAME owner-scoped ledger -> query must be remembered.
         s2 = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 1,
                           ledger_path=ledger)
-        with pytest.raises(RuntimeError, match="already queried"):
+        with pytest.raises(RuntimeError, match="already consumed"):
             s2.score_bundle(generation=1, arm="A", seed=9, bundle=b)
 
 
@@ -760,3 +760,69 @@ class TestP1NoKeyFailsClosed:
                 task_id="h1", question="Q?"))
         assert r.verdicts["EVALUATION_BASIS"] != "arr_hidden_research_bundle"
         assert r.verdicts["HIDDEN_EVALUATION"] == "INCONCLUSIVE"
+
+
+class TestCDEIsolationLedgerTasks:
+    def test_two_processes_racing_exactly_one_wins(self, tmp_path):
+        import subprocess, sys, textwrap
+        from pathlib import Path as _Path
+        Path = _Path
+        from research_runtime.rsi.query_ledger import QueryLedger
+        ledger = tmp_path / "race.sqlite"
+        script = textwrap.dedent(f"""
+            import sys
+            sys.path.insert(0, r'{Path.cwd().as_posix()}')
+            from research_runtime.rsi.query_ledger import QueryLedger
+            l = QueryLedger(r'{ledger.as_posix()}')
+            try:
+                l.register(campaign_id='c', hidden_set_sha256='h', generation=1,
+                           arm='A', task_id='t', seed=1, bundle_sha256='b',
+                           rubric_sha256='r', status='PENDING')
+                print('OK')
+            except RuntimeError:
+                print('CONSUMED')
+        """)
+        procs = [subprocess.Popen([sys.executable, "-c", script],
+                 stdout=subprocess.PIPE, text=True) for _ in range(2)]
+        results = sorted(p.communicate()[0].strip() for p in procs)
+        assert results == ["CONSUMED", "OK"]
+        assert QueryLedger(ledger).verify_chain()
+
+    def test_tampered_ledger_fails_closed(self, tmp_path):
+        import sqlite3
+        from research_runtime.rsi.query_ledger import QueryLedger
+        ledger = tmp_path / "t.sqlite"
+        l = QueryLedger(ledger)
+        l.register(campaign_id="c", hidden_set_sha256="h", generation=1,
+                   arm="A", task_id="t", seed=1, bundle_sha256="b",
+                   rubric_sha256="r", status="PENDING")
+        conn = sqlite3.connect(ledger)
+        conn.execute("UPDATE queries SET status='SCORED'")
+        conn.commit()
+        assert not QueryLedger(ledger).verify_chain()
+
+    def test_h1_bundle_cannot_get_h2_rubric(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "iso-hidden-key-0123456789")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.hidden_arr_runner import ResearchArtifactBundle
+        cases = [
+            {"id": "h1", "metric": "evidence_judgment_accuracy", "threshold": 0.5},
+            {"id": "h2", "metric": "question_discovery_quality", "threshold": 1.0},
+        ]
+        s = HiddenScorer(cases, 1)
+        b1 = ResearchArtifactBundle(task_id="h1", question="q1",
+            evidence_refs=[{"supports_conclusion": True}])
+        # h1 bundle scored with h1 rubric: pass
+        assert s.score_bundle(generation=1, arm="A", seed=1,
+                              bundle=b1)["score"] == 1.0
+        # h2 bundle using h2 rubric but NO questions -> fail
+        b2 = ResearchArtifactBundle(task_id="h2", question="q2")
+        assert s.score_bundle(generation=1, arm="A", seed=1,
+                              bundle=b2)["score"] == 0.0
+        s.cleanup()
+
+    def test_duplicate_task_ids_fail_closed(self, tmp_path):
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        with pytest.raises(ValueError, match="duplicate task ids"):
+            HiddenScorer([{"id": "h1", "metric": "x", "threshold": 0.5},
+                          {"id": "h1", "metric": "y", "threshold": 0.5}], 1)

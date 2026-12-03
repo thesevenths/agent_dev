@@ -31,14 +31,9 @@ cases = p["cases"]
 metrics = p["metrics"]
 per = []
 for c in cases:
-    # A hidden case may declare which capability it probes and a threshold;
-    # the child scores whether the REAL ARR run's structured capability vector
-    # meets it. No case content ever leaves this process.
     key = c.get("metric")
     threshold = c.get("threshold")
     if not key or threshold is None or key not in metrics:
-        # An unspecified case/metric/threshold cannot be scored; a zero here
-        # prevents fabricated PASS from empty capability vectors.
         per.append(0.0)
         continue
     per.append(1.0 if float(metrics[key]) >= float(threshold) else 0.0)
@@ -48,6 +43,90 @@ out = {"score": mean, "n": len(per), "signature": hashlib.sha256(
                sort_keys=True).encode()).hexdigest()}
 print(json.dumps(out))
 '''
+
+# C: bundle scoring runs in the SAME isolated worker boundary as score().
+# The worker reads the sealed cases file itself and returns ONLY the literal
+# fields below -- never case content, answer or rubric text.
+_CHILD_BUNDLE = r'''
+import json, os, sys, hashlib
+payload_path, cases_path = sys.argv[1], sys.argv[2]
+p = json.load(open(payload_path, encoding="utf-8"))
+cases_blob = json.load(open(cases_path, encoding="utf-8"))
+from research_runtime.rsi.scientific_quality import (
+    question_quality, hypothesis_quality, theory_discrimination,
+    experiment_design_quality, evidence_judgment, blind_review_metric,
+    BLIND_REVIEW_METRICS)
+from research_runtime.rsi.hidden_scorer import quality_judgment, structural_integrity
+task_id = str(p["task_id"])
+all_cases = cases_blob.get("cases", [])
+# D: select ONLY the rubric belonging to this exact task_id.
+mine = [c for c in all_cases if str(c.get("id", "")) == task_id]
+if len(mine) != 1:
+    print(json.dumps({"status": "SCORING_FAILED",
+                      "reason": "unknown_or_duplicate_task_id",
+                      "task_id": task_id}))
+    sys.exit(0)
+rubric_sha = hashlib.sha256(json.dumps(
+    mine[0], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+data = p["bundle"]
+scores, judgments = [], []
+for c in mine:
+    key = str(c.get("check") or c.get("metric") or "")
+    threshold = c.get("threshold")
+    j = quality_judgment(key, data)
+    v = j.get("score")
+    scores.append(0.0 if v is None or threshold is None
+                  else (1.0 if float(v) >= float(threshold) else 0.0))
+    judgments.append({"metric": key, **j})
+mean = sum(scores) / len(scores) if scores else 0.0
+all_inc = all(j.get("status") == "INCONCLUSIVE" for j in judgments)
+out = {
+    "score": mean, "n": len(scores), "status": "SCORED",
+    "task_id": task_id,
+    "bundle_sha256": hashlib.sha256(json.dumps(
+        data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest(),
+    "rubric_sha256": rubric_sha,
+    "scientific_quality": judgments,
+    "structural_integrity": structural_integrity(data),
+    "verdict": "INCONCLUSIVE" if all_inc else "ASSESSED",
+}
+print(json.dumps(out))
+'''
+
+
+def structural_integrity(data: dict[str, Any]) -> dict[str, Any]:
+    stages = ("questions_found", "hypotheses", "theories",
+              "experiments", "analysis")
+    present = {s: bool(data.get(s)) for s in stages}
+    return {"stages_present": present,
+            "fraction": sum(present.values()) / len(stages),
+            "note": "structural completeness only; NOT scientific quality"}
+
+
+def quality_judgment(metric: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Content-based judgment; non-objective metrics stay INCONCLUSIVE."""
+    from .scientific_quality import (
+        question_quality, hypothesis_quality, theory_discrimination,
+        experiment_design_quality, evidence_judgment, blind_review_metric,
+        BLIND_REVIEW_METRICS)
+    if metric in BLIND_REVIEW_METRICS:
+        return blind_review_metric(metric)
+    mapping = {
+        "question_discovery_quality": lambda: question_quality(
+            data.get("questions_found", [])),
+        "hypothesis_falsifiability": lambda: hypothesis_quality(
+            data.get("hypotheses", [])),
+        "competing_theory_discrimination": lambda: theory_discrimination(
+            data.get("theories", []), (data.get("experiments") or [None])[0]),
+        "experiment_design_quality": lambda: experiment_design_quality(
+            data.get("experiments", [])),
+        "experiment_execution_validity": lambda: experiment_design_quality(
+            data.get("experiments", [])),
+        "evidence_judgment_accuracy": lambda: evidence_judgment(
+            data.get("evidence_refs", [])),
+    }
+    fn = mapping.get(metric)
+    return fn() if fn else blind_review_metric(metric)
 
 
 class HiddenScorer:
@@ -60,37 +139,35 @@ class HiddenScorer:
     def __init__(
         self, cases: list[dict[str, Any]], terminal_generation: int, *,
         ledger_path: str | Path | None = None,
+        campaign_id: str = "",
     ):
         self._sha = _sha(cases)
         self._terminal = terminal_generation
+        self._campaign_id = campaign_id or self._sha[:16]
         self._fd, self._path = tempfile.mkstemp(prefix="arr_hidden_", suffix=".json")
         os.close(self._fd)
         os.chmod(self._path, 0o600)
         Path(self._path).write_text(json.dumps(
             {"cases": cases}, ensure_ascii=False), encoding="utf-8")
-        self._used_by: set[tuple[str, int]] = set()
+        # D: validate task identity up front -- no unknown/duplicate/missing.
+        ids = [str(c.get("id", "")) for c in cases]
+        if not ids or any(not i for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError("hidden cases have missing or duplicate task ids")
+        self._task_ids = set(ids)
         import secrets
-        self._nonce = secrets.token_hex(16)  # signature salt, not derivable externally
-        # P1-4/5/8: one shared, PERSISTENT query registry across both scoring
-        # entry points. Survives process restart; key = (gen, arm, task, seed).
-        # P1-8: persistence is OWNER-SCOPED. The campaign passes a stable,
-        # root-scoped ledger_path so a restarted process sees the same registry.
-        # Standalone/test instances get an isolated ledger (nonce-salted) so
-        # independent evaluations cannot poison one another's query history.
-        self._ledger_path = (Path(ledger_path) if ledger_path is not None
-                             else Path(self._path).with_name(
-                                 f"arr_hidden_queries_{self._nonce[:8]}.jsonl"))
-        self._used_queries: set[tuple[int, str, str, int]] = set()
-        if self._ledger_path.exists():
-            for line in self._ledger_path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    row = json.loads(line)
-                    self._used_queries.add((
-                        int(row["generation"]), str(row["arm"]),
-                        str(row["task_id"]), int(row["seed"])))
+        self._nonce = secrets.token_hex(16)
         # P1-7: HMAC signing key from env; no key -> fail closed on signatures.
         from ..memory.receipt_signer import signer_from_env_or_none
         self._signer = signer_from_env_or_none("ARR_HIDDEN_HMAC_KEY")
+        # E: transactional SQLite registry. campaign passes a stable path;
+        # standalone instances get an isolated nonce-salted path.
+        from .query_ledger import QueryLedger
+        self._ledger_path = (Path(ledger_path) if ledger_path is not None
+                             else Path(self._path).with_name(
+                                 f"arr_hidden_queries_{self._nonce[:8]}.sqlite"))
+        self._ledger = QueryLedger(self._ledger_path, signer=self._signer)
+        if not self._ledger.verify_chain():
+            raise ValueError("hidden query ledger tampered or corrupt; fail closed")
 
     @property
     def sha256(self) -> str:
@@ -104,22 +181,18 @@ class HiddenScorer:
 
     def _register_query(
         self, generation: int, arm: str, task_id: str, seed: int,
-    ) -> None:
-        """P1-4/5: single gate for BOTH score() and score_bundle()."""
-        key = (int(generation), str(arm), str(task_id), int(seed))
-        if key in self._used_queries:
-            raise RuntimeError(
-                f"hidden set already queried for {generation}/{arm}/{task_id}/{seed}")
-        # Exclusive append: record BEFORE scoring so a worker failure cannot
-        # be used to probe the hidden set repeatedly.
-        with self._ledger_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"generation": key[0], "arm": key[1],
-                                 "task_id": key[2], "seed": key[3]},
-                                sort_keys=True) + "\n")
-            fh.flush()
-            import os as _os
-            _os.fsync(fh.fileno())
-        self._used_queries.add(key)
+        *, bundle_sha256: str = "", rubric_sha256: str = "",
+        status: str = "PENDING",
+    ) -> Any:
+        """E: single transactional gate for BOTH scoring entry points."""
+        if task_id and task_id not in self._task_ids:
+            raise ValueError(f"unknown hidden task id: {task_id}")
+        return self._ledger.register(
+            campaign_id=self._campaign_id,
+            hidden_set_sha256=self._sha,
+            generation=generation, arm=arm, task_id=task_id, seed=seed,
+            bundle_sha256=bundle_sha256, rubric_sha256=rubric_sha256,
+            status=status)
 
     def _signed(self, payload: dict[str, Any]) -> dict[str, Any]:
         """P1-7: true HMAC signature; no key -> INCONCLUSIVE signature."""
@@ -138,7 +211,10 @@ class HiddenScorer:
                 f"hidden set only scorable at generation {self._terminal}")
         # P1-5: same key space as score_bundle -- cross-interface duplicate
         # queries are now rejected.
-        self._register_query(generation, arm, task_id, seed)
+        self._register_query(
+            generation, arm, task_id, seed,
+            bundle_sha256=_sha(capability_scores.scores),
+            rubric_sha256=self._sha, status="PENDING")
 
         payload_path = Path(self._path).with_name(
             f"arr_hidden_payload_{self._nonce[:8]}_{_sha([arm, seed])[:8]}.json")
@@ -184,122 +260,62 @@ class HiddenScorer:
         # every hidden task to the runner, so keying only by (arm, seed)
         # made multi-task campaigns crash on the second task.
         task_id = str(getattr(bundle, "task_id", ""))
-        # P1-4/5: identical registry gate as score().
-        self._register_query(generation, arm, task_id, seed)
-        cases = json.loads(Path(self._path).read_text(encoding="utf-8"))["cases"]
         data = bundle.to_dict() if hasattr(bundle, "to_dict") else bundle
-        # Deterministic rubric: each case checks a frozen structural/scientific
-        # property of the REAL research bundle. No LLM self-score is consulted.
-        scores: list[float] = []
-        judgments: list[dict[str, Any]] = []
-        for c in cases:
-            # BUGFIX: configs freeze `metric`; legacy configs used `check`.
-            key = str(c.get("check") or c.get("metric") or "")
-            threshold = c.get("threshold")
-            judgment = self._quality_judgment(key, data)
-            value = judgment.get("score")
-            if value is None or threshold is None:
-                # INCONCLUSIVE: no objective auto-score. Never a fabricated PASS.
-                scores.append(0.0)
-            else:
-                scores.append(1.0 if float(value) >= float(threshold) else 0.0)
-            judgments.append({"metric": key, **judgment})
-        mean = sum(scores) / len(scores) if scores else 0.0
-        # P0-2: structural completeness is reported SEPARATELY and NEVER maps
-        # to scientific quality. A hundred empty questions cannot raise score.
-        structural = self._structural_integrity(data)
-        all_inconclusive = all(j.get("status") == "INCONCLUSIVE" for j in judgments)
+        bundle_sha = _sha(data)
+        # D: reject unknown/duplicate ids; each task gets its OWN rubric in
+        # the worker. Register the query BEFORE scoring (no oracle probing).
+        self._register_query(
+            generation, arm, task_id, seed,
+            bundle_sha256=bundle_sha, rubric_sha256="", status="PENDING")
+        # C: the parent NEVER reads cases; the isolated worker reads the sealed
+        # cases file and returns only the literal result fields.
+        payload_path = Path(self._path).with_name(
+            f"arr_bundle_{self._nonce[:8]}_{_sha([arm, task_id, seed])[:8]}.json")
+        fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"task_id": task_id, "bundle": data, "nonce": self._nonce},
+                      fh, ensure_ascii=False)
+        os.chmod(payload_path, 0o600)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", _CHILD_BUNDLE,
+                 str(payload_path), str(self._path)],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                raise RuntimeError(
+                    f"hidden bundle worker failed: {proc.stderr[:300]}")
+            out = json.loads(proc.stdout.strip().splitlines()[-1])
+        except subprocess.TimeoutExpired:
+            out = {"status": "SCORING_FAILED", "reason": "WORKER_TIMEOUT"}
+        except Exception as exc:
+            out = {"status": "SCORING_FAILED", "reason": str(exc)[:200]}
+        finally:
+            payload_path.unlink(missing_ok=True)
+        if out.get("status") == "SCORING_FAILED":
+            return self._signed({
+                "score": 0.0, "status": "SCORING_FAILED",
+                "reason": out.get("reason", "worker failed"),
+                "task_id": task_id, "arm": arm, "seed": seed,
+                "generation": generation,
+            })
+        # D: worker returns task/rubric/bundle identity; verify they match.
+        if out.get("task_id") != task_id:
+            return self._signed({
+                "score": 0.0, "status": "SCORING_FAILED",
+                "reason": "worker task_id mismatch", "task_id": task_id,
+                "arm": arm, "seed": seed, "generation": generation})
         return self._signed({
-            "score": mean, "n": len(scores), "arm": arm, "seed": seed,
+            "score": float(out["score"]), "n": int(out["n"]),
+            "status": "SCORED", "arm": arm, "seed": seed,
             "task_id": task_id, "generation": generation,
-            "scientific_quality": judgments,
-            "structural_integrity": structural,
-            "verdict": "INCONCLUSIVE" if all_inconclusive else "ASSESSED",
-            "bundle_sha256": getattr(bundle, "sha256", ""),
+            "scientific_quality": out["scientific_quality"],
+            "structural_integrity": out["structural_integrity"],
+            "verdict": out["verdict"],
+            "bundle_sha256": out["bundle_sha256"],
+            "rubric_sha256": out["rubric_sha256"],
         })
-
-    @staticmethod
-    def _structural_integrity(data: dict[str, Any]) -> dict[str, Any]:
-        stages = ("questions_found", "hypotheses", "theories",
-                  "experiments", "analysis")
-        present = {s: bool(data.get(s)) for s in stages}
-        return {"stages_present": present,
-                "fraction": sum(present.values()) / len(stages),
-                "note": "structural completeness only; NOT scientific quality"}
-
-    @staticmethod
-    def _quality_judgment(metric: str, data: dict[str, Any]) -> dict[str, Any]:
-        """P0-2: real content criteria, not counts."""
-        from .scientific_quality import (
-            question_quality, hypothesis_quality, theory_discrimination,
-            experiment_design_quality, evidence_judgment, blind_review_metric,
-            BLIND_REVIEW_METRICS)
-        if metric in BLIND_REVIEW_METRICS:
-            return blind_review_metric(metric)
-        mapping = {
-            "question_discovery_quality": lambda: question_quality(
-                data.get("questions_found", [])),
-            "hypothesis_falsifiability": lambda: hypothesis_quality(
-                data.get("hypotheses", [])),
-            "competing_theory_discrimination": lambda: theory_discrimination(
-                data.get("theories", []),
-                (data.get("experiments") or [None])[0]),
-            "experiment_design_quality": lambda: experiment_design_quality(
-                data.get("experiments", [])),
-            "experiment_execution_validity": lambda: experiment_design_quality(
-                data.get("experiments", [])),
-            "evidence_judgment_accuracy": lambda: evidence_judgment(
-                data.get("evidence_refs", [])),
-        }
-        fn = mapping.get(metric)
-        if fn:
-            return fn()
-        # Legacy structural metric names: NOT scientific quality. Return
-        # INCONCLUSIVE rather than laundering a count into a quality score.
-        if metric in ("questions_found", "hypotheses", "theories",
-                      "experiments", "evidence_refs", "analysis", "overall"):
-            return blind_review_metric(metric)
-        return blind_review_metric(metric)
-
-    @staticmethod
-    def _rubric_value(check: str, data: dict[str, Any]) -> float | None:
-        """Frozen rubric checks on artifact content (not self-scores)."""
-        checks = {
-            "questions_found": lambda d: len(d.get("questions_found", [])),
-            "hypotheses": lambda d: len(d.get("hypotheses", [])),
-            "theories": lambda d: len(d.get("theories", [])),
-            "experiments": lambda d: len(d.get("experiments", [])),
-            "evidence_refs": lambda d: len(d.get("evidence_refs", [])),
-            "analysis": lambda d: len(d.get("analysis", [])),
-        }
-        fn = checks.get(check)
-        if fn:
-            return float(fn(data))
-        # Capability-style metric names (e.g. "question_discovery_quality")
-        # map to the REAL bundle section that evidences them -- never to the
-        # agent's self-reported capability score.
-        semantic = {
-            "question_discovery_quality": "questions_found",
-            "hypothesis_falsifiability": "hypotheses",
-            "competing_theory_discrimination": "theories",
-            "experiment_design_quality": "experiments",
-            "experiment_execution_validity": "experiments",
-            "evidence_judgment_accuracy": "evidence_refs",
-            "counterexample_discovery": "analysis",
-            "confounder_control": "analysis",
-            "failure_experience_utilization": "analysis",
-            "unseen_task_generalization": "experiments",
-        }
-        mapped = semantic.get(check)
-        if mapped:
-            return float(checks[mapped](data))
-        if check == "overall":
-            # Fraction of research stages actually present in the bundle.
-            present = sum(1 for k in ("questions_found", "hypotheses", "theories",
-                                      "experiments", "analysis")
-                          if data.get(k))
-            return present / 5.0
-        return None
 
     def cleanup(self) -> None:
         Path(self._path).unlink(missing_ok=True)

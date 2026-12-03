@@ -252,7 +252,7 @@ def run_recursive_harness_rsi_campaign(
     # P1-8: stable, root-scoped query ledger survives process restarts.
     hidden = HiddenScorer(
         hidden_tasks, cfg.terminal_generation or 0,
-        ledger_path=out / "hidden_query_ledger.jsonl")
+        ledger_path=out / "hidden_query_ledger.sqlite")
     result = RSICampaignResult(config=cfg, hidden_test_sha=hidden.sha256,
                                artifact_dir=str(out))
     arr_runner_calls = [0]  # mutable counter; mutated at terminal scoring
