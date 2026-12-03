@@ -769,6 +769,7 @@ class TestCDEIsolationLedgerTasks:
         Path = _Path
         from research_runtime.rsi.query_ledger import QueryLedger
         ledger = tmp_path / "race.sqlite"
+        QueryLedger(ledger)  # pre-create schema so processes only race on INSERT
         script = textwrap.dedent(f"""
             import sys
             sys.path.insert(0, r'{Path.cwd().as_posix()}')
@@ -826,3 +827,43 @@ class TestCDEIsolationLedgerTasks:
         with pytest.raises(ValueError, match="duplicate task ids"):
             HiddenScorer([{"id": "h1", "metric": "x", "threshold": 0.5},
                           {"id": "h1", "metric": "y", "threshold": 0.5}], 1)
+
+
+class TestFMultiTaskStatistics:
+    def test_single_task_100_seeds_stays_inconclusive(self, tmp_path):
+        from research_runtime.rsi import CampaignConfig
+        tasks = [{"id": "h1", "metric": "x", "threshold": 0.5}]
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=CampaignConfig(
+                generations=3, terminal_generation=2,
+                seeds=tuple(range(1, 21)), min_seeds=3, min_tasks=3, mme=0.01),
+            baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=tasks, evaluator=lambda t, h, s: 0.5)
+        assert r.statistical_report["n_independent_tasks"] >= 1
+        assert r.verdicts.get("RECURSIVE_RSI_EXECUTION") != "IMPROVED"
+        assert r.statistical_report["preregistration"]["min_tasks"] == 3
+
+    def test_real_task_ids_in_observations(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "stats-hidden-key-0123456789")
+        from research_runtime.rsi import CampaignConfig
+        tasks = [
+            {"id": "h1", "metric": "overall", "threshold": 0.9},
+            {"id": "h2", "metric": "overall", "threshold": 0.9},
+        ]
+        r = run_recursive_harness_rsi_campaign(
+            root=tmp_path, config=CampaignConfig(
+                generations=3, terminal_generation=2,
+                seeds=(1, 2, 3), min_seeds=3, min_tasks=2),
+            baseline_harness={"h": 1},
+            evolution_tasks=[{"id": "p1"}], promotion_tasks=[{"id": "p2"}],
+            hidden_tasks=tasks, evaluator=lambda t, h, s: 0.1,
+            hidden_arr_runner=lambda prompt, harness, seed: __import__(
+                "research_runtime.rsi.hidden_arr_runner",
+                fromlist=["ResearchArtifactBundle"]).ResearchArtifactBundle(
+                    task_id=__import__("json").loads(prompt)["task_id"],
+                    question=__import__("json").loads(prompt)["question"]))
+        tasks_seen = {o["task_id"] for o in
+                      r.statistical_report["observations"]}
+        assert tasks_seen == {"h1", "h2"}
+        assert "hidden_terminal" not in tasks_seen
