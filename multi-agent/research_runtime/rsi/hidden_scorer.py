@@ -335,7 +335,11 @@ class HiddenScorer:
         if execution_auth is not None:
             try:
                 verified, reason = execution_auth.verify(
-                    identity_verifier, runner_registry or {})
+                    identity_verifier, runner_registry or {},
+                    expected_task_id=str(getattr(bundle, "task_id", "")),
+                    expected_seed=int(seed),
+                    expected_harness_sha256=str(harness_sha256),
+                    expected_bundle_sha256=str(getattr(bundle, "sha256", "")))
                 exec_auth_status, exec_auth_reason = reason, reason
             except Exception as exc:
                 exec_auth_status = "EXECUTION_AUTHENTICATION_ERROR"

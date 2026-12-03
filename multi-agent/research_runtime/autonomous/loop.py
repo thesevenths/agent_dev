@@ -429,18 +429,24 @@ def run_autonomous_research(
     from ..evidence_chain import EvidenceChain
     # P1-4: Runtime-injected frozen contract SHA. NEVER read from `options`
     # (LLM/caller-controlled); use the value captured at run start.
-    from ..execution_record import ExecutionRecorder
+    from ..execution_record import ExecutionRecorder, collector_trust_from_env
     from ..memory.receipt_signer import signer_from_env_or_none
     _att_signer = signer_from_env_or_none("ARR_EXECUTION_HMAC_KEY")
+    # P0-1: independent collector trust boundary, wired from env. Without it
+    # VERIFIED_EXECUTION remains BLOCKED -- no internal self-signing.
+    _collector_registry, _collector_verifier = collector_trust_from_env()
     execution_recorder = ExecutionRecorder(
         recorder_id=_sha({"workdir": str(root.resolve())})[:16],
-        signer=_att_signer) if _att_signer else None
+        signer=_att_signer,
+        identity_verifier=_collector_verifier) if _att_signer else None
     evidence_chain = EvidenceChain(
         root / "evidence_chain",
         frozen_contract_sha=frozen_contract_sha_at_creation,
         attestation_verifier=(
             (lambda att, sig: execution_recorder.signer.verify(att.payload(), sig))
             if execution_recorder else None),
+        collector_registry=_collector_registry,
+        collector_identity_verifier=_collector_verifier,
     )
     budget_ledger_path = root / "budget_ledger.jsonl"
     budget_ledger: list[dict[str, Any]] = []

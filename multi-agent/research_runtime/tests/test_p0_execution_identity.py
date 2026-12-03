@@ -346,3 +346,135 @@ class TestP0TrustedExecutionBoundary:
                          domain="generic", metrics=["mean"])
         assert att.provenance_tier == ATTESTED_INPUT
         assert not att.collector_proof_sha256
+
+
+class TestP0TrustBoundaryEndToEnd:
+    """BUG-1/2: VERIFIED_EXECUTION must survive a full EvidenceChain verify."""
+    def test_verified_execution_passes_full_chain_verify(self, tmp_path):
+        from research_runtime.evidence_chain import EvidenceChain, EvidenceManifest
+        from research_runtime.execution_record import (
+            TrustedExecutionCollector, ExecutionRecorder)
+        from research_runtime.memory import ReceiptSigner
+        id_signer = ReceiptSigner(b"independent-identity-key-0123456789")
+        from research_runtime.execution_record import CollectorIdentity, CollectorRegistry
+        identity = CollectorIdentity(
+            collector_id="col_e2e", engine_id="eng_e2e", engine_version="3.0",
+            executable_sha256="exec-e2e", build_sha256="build-e2e",
+            registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z").sign(id_signer)
+        registry = CollectorRegistry((identity,), id_signer)
+        collector = TrustedExecutionCollector(identity, registry, id_signer)
+        exec_signer = ReceiptSigner(b"execution-key-0123456789abcdef")
+        rec = ExecutionRecorder("rec_e2e", exec_signer,
+                                identity_verifier=id_signer)
+        chain = EvidenceChain(
+            tmp_path / "chain", frozen_contract_sha="a" * 64,
+            attestation_verifier=lambda a, s: exec_signer.verify(a.payload(), s),
+            collector_registry=registry, collector_identity_verifier=id_signer)
+        att = rec.record_verified(
+            collector=collector,
+            raw_observations={"values": [1.0, 2.0, 3.0]},
+            configuration_hash="cfg", seed=1,
+            engine_output={"metrics": {"mean": 2.0},
+                           "raw_data_hash": "declared", "configuration_hash": "cfg",
+                           "dataset_version": "ds", "engine_version": "eng_e2e",
+                           "evaluation_version": "v1", "code_commit": "cc",
+                           "split_hash": "split", "random_seeds": (1,)},
+            domain="generic", metrics=["mean"],
+            engine_id=identity.engine_id, engine_version=identity.engine_version,
+            build_sha256=identity.build_sha256,
+            executable_sha256=identity.executable_sha256)
+        assert att.provenance_tier == VERIFIED_EXECUTION
+        m = chain.bind_engine_execution(
+            decision_id="d_e2e", hypothesis_id="h_e2e",
+            engine_output={"metrics": {"mean": 2.0},
+                           "raw_data_hash": "declared", "configuration_hash": "cfg",
+                           "dataset_version": "ds", "engine_version": "eng_e2e",
+                           "evaluation_version": "v1", "code_commit": "cc",
+                           "split_hash": "split", "random_seeds": (1,)},
+            raw_observations={"values": [1.0, 2.0, 3.0]},
+            recorder=rec, domain="generic")
+        out = chain.verify("d_e2e_" + m.run_id)
+        assert out.valid, out.failed_checks
+        assert "collector_proof_sha_mismatch" not in out.failed_checks
+
+    def test_no_registry_wired_verification_fails_closed(self, tmp_path):
+        # Without a wired collector registry, a VERIFIED manifest fails chain.
+        from research_runtime.evidence_chain import EvidenceChain
+        from research_runtime.execution_record import (
+            TrustedExecutionCollector, ExecutionRecorder, CollectorIdentity,
+            CollectorRegistry)
+        from research_runtime.memory import ReceiptSigner
+        id_signer = ReceiptSigner(b"independent-identity-key-0123456789")
+        identity = CollectorIdentity(
+            collector_id="col_x", engine_id="e", engine_version="1",
+            executable_sha256="x", build_sha256="x",
+            registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z").sign(id_signer)
+        reg = CollectorRegistry((identity,), id_signer)
+        collector = TrustedExecutionCollector(identity, reg, id_signer)
+        exec_signer = ReceiptSigner(b"execution-key-0123456789abcdef")
+        rec = ExecutionRecorder("rec_x", exec_signer, identity_verifier=id_signer)
+        chain = EvidenceChain(
+            tmp_path / "chain2", frozen_contract_sha="a" * 64,
+            attestation_verifier=lambda a, s: exec_signer.verify(a.payload(), s),
+            collector_registry=None, collector_identity_verifier=None)
+        eo = {"metrics": {"mean": 2.0}, "raw_data_hash": "d",
+              "configuration_hash": "cfg", "dataset_version": "ds",
+              "engine_version": "1", "evaluation_version": "v1",
+              "code_commit": "cc", "split_hash": "split",
+              "random_seeds": (1,)}
+        att = rec.record_verified(
+            collector=collector, raw_observations={"values": [1.0, 2.0, 3.0]},
+            configuration_hash="cfg", seed=1, engine_output=eo,
+            domain="generic", metrics=["mean"], engine_id="e",
+            engine_version="1", build_sha256="x", executable_sha256="x")
+        m2 = chain.bind_engine_execution(
+            decision_id="dx", hypothesis_id="hx", engine_output=eo,
+            raw_observations={"values": [1.0, 2.0, 3.0]},
+            recorder=rec, domain="generic", attestation=att)
+        out = chain.verify("dx_" + m2.run_id)
+        assert not out.valid
+        assert "collector_trust_boundary_missing" in out.failed_checks
+
+
+class TestP0CollectorTrustFromEnv:
+    """BUG-2: the REAL production wiring function must not crash."""
+    def test_no_env_returns_none(self, monkeypatch):
+        monkeypatch.delenv("ARR_TRUSTED_COLLECTORS", raising=False)
+        monkeypatch.delenv("ARR_COLLECTOR_IDENTITY_HMAC_KEY", raising=False)
+        from research_runtime.execution_record import collector_trust_from_env
+        assert collector_trust_from_env() == (None, None)
+
+    def test_with_configured_registry_returns_trust(self, monkeypatch):
+        import json
+        from research_runtime.memory import ReceiptSigner
+        key = b"independent-identity-key-0123456789"
+        signer = ReceiptSigner(key)
+        from research_runtime.execution_record import CollectorIdentity
+        ident = CollectorIdentity(
+            collector_id="env_col", engine_id="e", engine_version="1",
+            executable_sha256="x", build_sha256="x",
+            registered_at="2026-01-01T00:00:00Z",
+            expires_at="2099-01-01T00:00:00Z").sign(signer)
+        monkeypatch.setenv("ARR_COLLECTOR_IDENTITY_HMAC_KEY",
+                           key.decode("ascii"))
+        monkeypatch.setenv("ARR_TRUSTED_COLLECTORS", json.dumps([{
+            "collector_id": ident.collector_id, "engine_id": ident.engine_id,
+            "engine_version": ident.engine_version,
+            "executable_sha256": ident.executable_sha256,
+            "build_sha256": ident.build_sha256,
+            "registered_at": ident.registered_at,
+            "expires_at": ident.expires_at,
+            "identity_signature": ident.identity_signature}]))
+        from research_runtime.execution_record import collector_trust_from_env
+        registry, verifier = collector_trust_from_env()
+        assert registry is not None and verifier is not None
+        assert registry.lookup("env_col") is not None
+
+    def test_malformed_registry_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("ARR_COLLECTOR_IDENTITY_HMAC_KEY",
+                           "independent-identity-key-0123456789")
+        monkeypatch.setenv("ARR_TRUSTED_COLLECTORS", "NOT_JSON")
+        from research_runtime.execution_record import collector_trust_from_env
+        assert collector_trust_from_env() == (None, None)

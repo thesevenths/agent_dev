@@ -54,7 +54,7 @@ Environment: Windows / Python 3.13; no real LLM / SciNet++ / multi-OS CI matrix.
 ```
 PYTHONPATH=. python -m compileall -q research_runtime  -> COMPILE_OK
 PYTHONPATH=. python -m pytest <explicit 18 targets> --junitxml=... -q
-  -> 408 passed, 1 skipped, 1 warning (Windows symlink privilege)
+  -> 414 passed, 1 skipped, 1 warning (Windows symlink privilege)
 ```
 No fake runners. `test_m5_*_real_engine.py` are opt-in (skipped without keys)
 and are not counted as PASS.
@@ -65,7 +65,7 @@ total tracked 961 = 949 baseline-present + 12 repair-added
 baseline 405b747 originally 954 = 949 present + 5 archived
 (archive/temp-scripts-405b747). STATIC_REVIEW 13, EXECUTED 4,
 NOT_REVIEWED 724, NOT_AUDITED 23, DOCUMENTED 164, DATA_ASSET 28.
-manifest SHA-256 `f65926ae8bbc2eeecb0293cb17e5ecaace4b854af8d7a04ea4a608ae1a9d921d`
+manifest SHA-256 `02539850203763c8bcc473df68264df91003653c841b73cf0cf7db0a16de0374`
 (sidecar verified). No self-hash inside the manifest.
 
 ## BLOCKED / honest limitations

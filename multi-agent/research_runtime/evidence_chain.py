@@ -169,6 +169,7 @@ class EvidenceChain:
         raw_observations: dict[str, Any],
         recorder: Any, domain: str = "generic",
         question_id: str = "", hypothesis_id: str = "", theory_id: str = "",
+        attestation: Any | None = None,
     ) -> EvidenceManifest:
         """Bind a REAL engine output into a verifiable evidence chain.
 
@@ -195,9 +196,16 @@ class EvidenceChain:
                 "no raw observations; execution cannot be attested")
         from .execution_record import sha as _exec_sha
         declared = engine_output.get("metrics", {}) or {}
-        attestation = recorder.record(
-            engine_output=engine_output, raw_observations=raw_observations,
-            domain=domain, metrics=list(declared.keys()))
+        if attestation is None:
+            attestation = recorder.record(
+                engine_output=engine_output, raw_observations=raw_observations,
+                domain=domain, metrics=list(declared.keys()))
+        else:
+            # P0-2: an externally attested (possibly VERIFIED_EXECUTION)
+            # record may be bound; it is still checked by verify() below.
+            from .execution_record import ExecutionAttestation
+            if not isinstance(attestation, ExecutionAttestation):
+                raise ValueError("attestation must be an ExecutionAttestation")
         # P0-1: the RECORDER is the sole run_id issuer. The engine-supplied
         # run_id is only an audit hint and is NEVER used as authoritative
         # identity for manifest / run record / attestation.
@@ -235,6 +243,11 @@ class EvidenceChain:
             # B: recorder-generated identity + attestation, NOT engine-provided.
             "execution_attestation": attestation.payload(),
             "execution_attestation_signature": attestation.signature,
+            # P0-1: the FULL collector proof is persisted in the SEALED run
+            # record (not in the attestation payload, whose format is fixed).
+            # verify() re-hashes it against att.collector_proof_sha256 and
+            # independently re-validates identity/signature/build.
+            "collector_execution_proof": attestation.collector_proof or {},
             "random_seeds": tuple(engine_output["random_seeds"]),
         })
         manifest = EvidenceManifest(
@@ -455,7 +468,9 @@ class EvidenceChain:
                     if att.provenance_tier == VERIFIED_EXECUTION:
                         if not att.collector_proof_sha256:
                             failed.append("verified_execution_missing_collector_proof")
-                        proof = att.collector_proof or {}
+                        # Proof lives in the SEALED run record, not in the
+                        # attestation payload (fixed signature format).
+                        proof = (run or {}).get("collector_execution_proof") or {}
                         if _exec_sha(proof) != att.collector_proof_sha256:
                             failed.append("collector_proof_sha_mismatch")
                         if self.collector_registry is None or \

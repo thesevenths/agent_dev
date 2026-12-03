@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import math
 import secrets
 import time
@@ -236,6 +237,44 @@ def recomputer_descriptors(domain: str, metrics: list[str]) -> list[dict[str, st
 ATTESTED_INPUT = "ATTESTED_INPUT"
 VERIFIED_EXECUTION = "VERIFIED_EXECUTION"
 _PROVENANCE_TIERS = (ATTESTED_INPUT, VERIFIED_EXECUTION)
+
+
+def collector_trust_from_env() -> tuple[Any | None, Any | None]:
+    """P0-1: production wiring for the independent collector trust boundary.
+
+    Reads a JSON registry of independently-signed identities and a SEPARATE
+    HMAC key (distinct from the execution/recorder key). If either is absent,
+    returns (None, None) so no VERIFIED_EXECUTION can be issued or accepted --
+    the honest state when no real trust boundary has been deployed.
+    """
+    import os
+    from .memory.receipt_signer import signer_from_env_or_none
+    signer = signer_from_env_or_none("ARR_COLLECTOR_IDENTITY_HMAC_KEY")
+    raw = os.environ.get("ARR_TRUSTED_COLLECTORS", "")
+    if signer is None or not raw:
+        return None, None
+    try:
+        entries = json.loads(raw)
+    except (ValueError, TypeError):
+        return None, None
+    identities = []
+    for item in entries if isinstance(entries, list) else []:
+        try:
+            identities.append(CollectorIdentity(
+                collector_id=str(item["collector_id"]),
+                engine_id=str(item["engine_id"]),
+                engine_version=str(item["engine_version"]),
+                executable_sha256=str(item["executable_sha256"]),
+                build_sha256=str(item["build_sha256"]),
+                registered_at=str(item["registered_at"]),
+                expires_at=str(item["expires_at"]),
+                identity_signature=str(item["identity_signature"])))
+        except (KeyError, TypeError):
+            continue
+    try:
+        return CollectorRegistry(tuple(identities), signer), signer
+    except Exception:
+        return None, None
 
 
 @dataclass(frozen=True)

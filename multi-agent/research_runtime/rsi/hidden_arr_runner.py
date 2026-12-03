@@ -221,10 +221,17 @@ class ExecutionAuthentication:
         object.__setattr__(self, "identity_signature", signer.sign(self.payload()))
         return self
 
-    def verify(self, signer: Any, registry: Any) -> tuple[bool, str]:
-        """Verify signature AND that version/build match the TRUSTED registry.
+    def verify(
+        self, signer: Any, registry: Any, *,
+        expected_task_id: str = "", expected_seed: int | None = None,
+        expected_harness_sha256: str = "",
+        expected_bundle_sha256: str = "",
+    ) -> tuple[bool, str]:
+        """Verify signature, trusted registry AND per-scoring context binding.
 
-        Returns (ok, reason). No signer / no registry / unknown runner => fail.
+        P0-2 (BUG-3): a signed authentication for one bundle/task/seed must
+        NEVER be replayable on another. All provided expected values are
+        checked against the SIGNED payload on every verification.
         """
         if signer is None or registry is None:
             return False, "EXECUTION_AUTHENTICATION_BLOCKED"
@@ -237,6 +244,17 @@ class ExecutionAuthentication:
         if str(entry.get("runner_version", "")) != self.runner_version or \
                 str(entry.get("build_sha256", "")) != self.build_sha256:
             return False, "EXECUTION_AUTHENTICATION_BUILD_MISMATCH"
+        # Context binding: prevent replay across tasks/seeds/harness/bundles.
+        if expected_task_id and str(self.task_id) != str(expected_task_id):
+            return False, "EXECUTION_AUTHENTICATION_TASK_MISMATCH"
+        if expected_seed is not None and int(self.seed) != int(expected_seed):
+            return False, "EXECUTION_AUTHENTICATION_SEED_MISMATCH"
+        if expected_harness_sha256 and \
+                str(self.harness_sha256) != str(expected_harness_sha256):
+            return False, "EXECUTION_AUTHENTICATION_HARNESS_MISMATCH"
+        if expected_bundle_sha256 and \
+                str(self.bundle_sha256) != str(expected_bundle_sha256):
+            return False, "EXECUTION_AUTHENTICATION_BUNDLE_MISMATCH"
         return True, "EXECUTION_AUTHENTICATED"
 
 

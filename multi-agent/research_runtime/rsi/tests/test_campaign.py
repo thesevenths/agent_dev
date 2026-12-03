@@ -1570,3 +1570,28 @@ class TestP1LedgerFSMClosure:
         conn.execute("UPDATE events SET state=? WHERE seq=2", (SCORED,))
         conn.commit()
         assert not l.verify_chain()  # RESERVED -> SCORED illegal
+
+
+class TestP0ExecutionAuthReplay:
+    """BUG-3: signed execution auth cannot be replayed on another scoring."""
+    def test_auth_replay_on_other_bundle_rejected(self, monkeypatch):
+        from research_runtime.rsi.hidden_arr_runner import ExecutionAuthentication
+        from research_runtime.memory import ReceiptSigner
+        signer = ReceiptSigner(b"runner-auth-key-0123456789")
+        registry = {"r1": {"runner_version": "v1", "build_sha256": "build1"}}
+        auth = ExecutionAuthentication(
+            runner_id="r1", runner_version="v1", build_sha256="build1",
+            runner_sha256="x", engine_id="e", task_id="task_A", seed=1,
+            harness_sha256="harness_A", bundle_sha256="bundle_A",
+            execution_nonce="n1").sign(signer)
+        ok, reason = auth.verify(signer, registry)
+        assert ok and reason == "EXECUTION_AUTHENTICATED"
+        # Same auth on a different bundle/task must fail context binding.
+        ok2, reason2 = auth.verify(
+            signer, registry, expected_task_id="task_A", expected_seed=1,
+            expected_harness_sha256="harness_A",
+            expected_bundle_sha256="bundle_B")
+        assert not ok2 and reason2 == "EXECUTION_AUTHENTICATION_BUNDLE_MISMATCH"
+        ok3, reason3 = auth.verify(
+            signer, registry, expected_task_id="task_B", expected_seed=1)
+        assert not ok3 and reason3 == "EXECUTION_AUTHENTICATION_TASK_MISMATCH"

@@ -31,5 +31,5 @@ stays INCONCLUSIVE; Student-t serialization fields present; raw-hash and
 attestation-invalid seed records rejected; mixed screening neither inflates
 nor dilutes eligible scores.
 
-Full suite: 408 passed, 1 skipped (Windows symlink privilege), 1 warning.
+Full suite: 414 passed, 1 skipped (Windows symlink privilege), 1 warning.
 Skipped opt-in real-engine tests are NOT counted as PASS.
