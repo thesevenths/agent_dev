@@ -1243,3 +1243,15 @@ class TestP1ScientificQualitySchema:
         r = blind_review_metric("novelty")
         assert r["status"] == "INCONCLUSIVE" and r["score"] is None
         assert r["inconclusive_n"] == 1 and r["assessed_n"] == 0
+
+
+class TestP0LegacyScoreUsableGate:
+    def test_legacy_score_has_usable_status(self, monkeypatch):
+        monkeypatch.setenv("ARR_HIDDEN_HMAC_KEY", "legacy-key-0123456789")
+        from research_runtime.rsi.hidden_scorer import HiddenScorer
+        from research_runtime.rsi.arr_capability_evaluator import CapabilityScores
+        s = HiddenScorer([{"id": "h1", "metric": "overall", "threshold": 0.5}], 2)
+        out = s.score(generation=2, arm="A", seed=1,
+                      capability_scores=CapabilityScores(scores={"overall": 0.8}))
+        assert out["status"] == "SCORED"
+        assert out["usable"] is True and out["signature_status"] == "SIGNED"

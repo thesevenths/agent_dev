@@ -353,3 +353,17 @@ class TestP1MemoryConsistencyAndSeeds:
             code_commit="cc", random_seeds=(1, 2, 3), uncertainty={"mse": 0.1},
             seed_run_ids={1: "r1", 2: "r2", 3: "r3"})
         EvidenceMemory._validate_seed_bindings(fact)  # no raise
+
+
+class TestP1SeedBindingRealPath:
+    def test_multiseed_without_binding_rejected_on_real_path(self, tmp_path):
+        from research_runtime.memory import ExperimentFact, EvidenceMemory, ResearchMemoryStore
+        from research_runtime.memory import EvidenceValidator
+        mem = EvidenceMemory(ResearchMemoryStore(tmp_path / "m.jsonl"),
+                             EvidenceValidator())
+        fact = ExperimentFact(
+            experiment_id="e", raw_data_hash="r", configuration_hash="c",
+            dataset_version="d", engine_version="g", evaluation_version="v",
+            code_commit="cc", random_seeds=(1, 2, 3), uncertainty={"mse": 0.1})
+        with pytest.raises(ValueError, match="seed_run_ids"):
+            mem.record_experiment(fact)

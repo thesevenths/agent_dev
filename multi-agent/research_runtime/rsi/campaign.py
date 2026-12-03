@@ -651,13 +651,25 @@ def run_recursive_harness_rsi_campaign(
                         scored = hidden.score(
                             generation=gen, arm=arm, seed=seed,
                             capability_scores=obs)
-                        terminal_hidden_scores[("legacy", seed)] = scored["score"]
+                        # P0-2: apply the SAME usable gate as the bundle path;
+                        # never let a failed/unsigned/zero-n score enter stats.
+                        usable = (scored.get("status") == "SCORED"
+                                  and scored.get("signature_status") == "SIGNED"
+                                  and scored.get("usable") is True
+                                  and scored.get("score") is not None
+                                  and int(scored.get("n", 0) or 0) > 0)
+                        if usable:
+                            terminal_hidden_scores[("legacy", seed)] = float(
+                                scored["score"])
                         result.hidden_access_ledger.append({
                             "arm": arm, "seed": seed, "generation": gen,
                             "task_id": "legacy",
                             "signature": scored["signature"],
                             "final_harness_sha": final_harness_sha,
                             "n": scored["n"],
+                            "status": scored.get("status", ""),
+                            "signature_status": scored.get("signature_status", ""),
+                            "usable": usable,
                         })
 
             # ---- Records for every seed in this generation (frozen version) ----

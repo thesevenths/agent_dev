@@ -219,6 +219,8 @@ def handler_run_experiment(ctx: HandlerContext, d: dict[str, Any]) -> dict[str, 
         # B: raw observations must survive the handler boundary; without them
         # no execution attestation / metric recomputation is possible.
         "raw_observations", "domain",
+        # P1-7: per-seed execution identity must survive the handler boundary.
+        "run_id", "seed_run_ids",
     )
     provenance = {k: out[k] for k in provenance_keys if k in out}
     return ctx.store("ExperimentResult").append({

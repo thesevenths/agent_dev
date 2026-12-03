@@ -43,7 +43,7 @@ no multi-OS CI matrix available. No FakeRunner / fabricated results / auto appro
 ```
 PYTHONPATH=. python -m compileall -q research_runtime                 -> COMPILE_OK
 PYTHONPATH=. python -m pytest tests/rt_tests/... research_runtime/... \
-  --junitxml=/tmp/post405_junit.xml -q                                -> 370 passed, 1 skipped
+  --junitxml=/tmp/post405_junit.xml -q                                -> 373 passed, 1 skipped
 ```
 1 skipped: pytest symlink privilege on Windows. Full JUnit: `/tmp/post405_junit.xml`.
 

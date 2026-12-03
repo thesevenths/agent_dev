@@ -289,11 +289,14 @@ class HiddenScorer:
             # Child input is ephemeral; hidden cases file stays sealed.
             payload_path.unlink(missing_ok=True)
         # P1-7: the child's bare SHA256 is NOT a signature; re-sign with HMAC.
+        n = int(out["n"])
         return self._signed({
-            "score": float(out["score"]), "n": int(out["n"]),
+            "score": float(out["score"]), "n": n,
             "child_digest": str(out["signature"]),
             "arm": arm, "seed": seed, "task_id": task_id,
             "generation": generation,
+            "status": "SCORED" if n > 0 else "SCORING_FAILED",
+            "usable": n > 0,
         })
 
     def score_bundle(

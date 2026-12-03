@@ -49,6 +49,7 @@ def _fact(**kw):
         raw_data_hash="raw1", evidence_sha256="exp1", manifest_sha256=TEST_MANIFEST_SHA, code_commit="abc123", dataset_version="ds1",
         configuration_hash="cfg1", engine_version="scinet1",
         evaluation_version="eval1", random_seeds=(1, 2, 3),
+        seed_run_ids={1: "run1", 2: "run2", 3: "run3"},
         metrics={"mse": 0.1}, uncertainty={"mse": 0.01},
         applicability_conditions=["pendulum"],
     )

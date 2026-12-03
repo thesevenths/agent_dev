@@ -300,19 +300,31 @@ class EvidenceMemory:
 
     @staticmethod
     def _validate_seed_bindings(fact: ExperimentFact) -> None:
-        """P1-7: seeds unique; each bound to its OWN execution record."""
+        """P1-7: seeds unique; each bound to its OWN execution record.
+
+        A fact claiming multiple seeds MUST provide a distinct run_id per
+        seed. A single run_id shared across seeds is NOT replication and is
+        rejected. This is enforced on the real record_experiment() path, not
+        only in tests.
+        """
         if len(set(fact.random_seeds)) != len(fact.random_seeds):
             raise ValueError("duplicate random seeds in ExperimentFact")
-        if fact.seed_run_ids:
-            explicit = [fact.seed_run_ids[s] for s in fact.random_seeds
-                        if s in fact.seed_run_ids]
-            if len(set(explicit)) != len(explicit):
-                raise ValueError(
-                    "multiple seeds share one run_id; not independent execution")
-            missing = [s for s in fact.random_seeds if s not in fact.seed_run_ids]
-            if missing:
-                raise ValueError(
-                    f"seeds without independent execution records: {missing}")
+        if len(fact.random_seeds) <= 1:
+            return
+        if not fact.seed_run_ids:
+            raise ValueError(
+                "multiple seeds require explicit seed_run_ids binding "
+                "(one independent run_id per seed); BLOCKED")
+        missing = [s for s in fact.random_seeds if s not in fact.seed_run_ids]
+        if missing:
+            raise ValueError(
+                f"seeds without independent execution records: {missing}")
+        bound = [fact.seed_run_ids[s] for s in fact.random_seeds]
+        if any(not str(r).strip() for r in bound):
+            raise ValueError("empty run_id in seed_run_ids; BLOCKED")
+        if len(set(bound)) != len(bound):
+            raise ValueError(
+                "multiple seeds share one run_id; not independent execution")
 
     def record_experiment(
         self, fact: ExperimentFact, *, origin: str = "EXPERIMENT",

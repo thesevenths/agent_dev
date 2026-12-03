@@ -139,23 +139,28 @@ class MetricRecomputer:
         return float(self.fn(raw))
 
 
-def _source_sha(fn: Callable) -> str:
-    """Hash the IMPLEMENTATION body, not just its name.
+def _source_sha(*fns: Callable) -> str:
+    """Hash the ACTUAL computation source(s), not just a name.
 
-    Changing a recomputer body changes its source hash; changing an unrelated
-    part of this module does not. This lets historical descriptors remain
-    resolvable after the registry grows.
+    P0-1: compute() calls `fn` (the raw->value adapter) while `impl` is the
+    math helper. BOTH must be bound: changing the field mapping in `fn` or the
+    math in `impl` changes the descriptor, so a historical attestation can
+    never be silently recomputed with new logic.
     """
-    try:
-        body = inspect.getsource(fn)
-    except (OSError, TypeError):
-        body = fn.__qualname__
-    return sha({"qualname": fn.__qualname__, "source": body})
+    parts = []
+    for fn in fns:
+        try:
+            body = inspect.getsource(fn)
+        except (OSError, TypeError):
+            body = fn.__qualname__
+        parts.append({"qualname": fn.__qualname__, "source": body})
+    return sha(parts)
 
 
 def _mk(domain: str, metric: str, version: str, fn: Callable,
         impl: Callable) -> MetricRecomputer:
-    return MetricRecomputer(domain, metric, version, _source_sha(impl), fn)
+    # Bind BOTH the adapter compute() invokes and the underlying math impl.
+    return MetricRecomputer(domain, metric, version, _source_sha(fn, impl), fn)
 
 
 # Every version ever released; old versions are immutable and retained so

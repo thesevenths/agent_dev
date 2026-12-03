@@ -633,6 +633,13 @@ def run_autonomous_research(
                     engine_version=str(p.get("engine_version", "")),
                     evaluation_version=str(p.get("evaluation_version", "")),
                     random_seeds=tuple(p.get("random_seeds", ()) or ()),
+                    # P1-7: bind each seed to its own execution record. The
+                    # engine declares seed_run_ids; if absent, multi-seed
+                    # facts are rejected by EvidenceMemory (fail-closed).
+                    run_id=str(p.get("run_id") or ""),
+                    seed_run_ids={
+                        int(k): str(v) for k, v in
+                        (p.get("seed_run_ids", {}) or {}).items()},
                     metrics={k: float(v) for k, v in (p.get("metrics", {}) or {}).items()
                              if isinstance(v, (int, float))},
                     uncertainty={k: float(v) for k, v in (p.get("uncertainty", {}) or {}).items()

@@ -57,5 +57,5 @@ the system under test; test signers use explicit test-only keys.
   + BEGIN IMMEDIATE), ledger chain stays valid (TestCDEIsolationLedgerTasks).
 
 ## Overall
-370 passed, 1 skipped (Windows symlink privilege). Every negative test targets
+373 passed, 1 skipped (Windows symlink privilege). Every negative test targets
 the production code path; no hand-built object bypasses the real gate.

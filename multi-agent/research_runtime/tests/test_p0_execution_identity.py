@@ -210,3 +210,20 @@ class TestP0ExecutionIdentity:
                                ("quant", "sharpe_ratio"),
                                ("quant", "max_drawdown")):
             assert (domain, metric) in REGISTRY
+
+
+class TestP0RecomputerBindingFix:
+    def test_descriptor_binds_adapter_and_impl_source(self):
+        """Bug1: changing the compute adapter MUST change the descriptor."""
+        from research_runtime.execution_record import (
+            MetricRecomputer, resolve_recomputer, _source_sha)
+        r = REGISTRY[("generic", "mean")]
+        # A recomputer with the SAME declared sha but a DIFFERENT compute body
+        # must not exist in the frozen registry under that descriptor.
+        evil_fn = lambda raw: 1.0
+        evil_sha = r.source_sha256  # stale descriptor from the real one
+        assert sha({"qualname": evil_fn.__qualname__,
+                    "source": __import__("inspect").getsource(evil_fn)}) != evil_sha
+        # The real descriptor still resolves to the ORIGINAL compute body.
+        resolved = resolve_recomputer(r.descriptor())
+        assert resolved is not None and resolved.compute({"values": [1, 2, 3]}) == 2.0

@@ -312,6 +312,7 @@ class TestEvidenceMemoryWiredIntoLoop:
             "raw_data_hash": "h1", "code_commit": "c1", "dataset_version": "ds1",
             "configuration_hash": "cfg1", "engine_version": "e1",
             "evaluation_version": "ev1", "random_seeds": [1, 2],
+            "seed_run_ids": {1: "run1", 2: "run2"}, "run_id": "run1",
             "uncertainty": {"mse": 0.01},
         }
         def engine(d):
@@ -464,6 +465,7 @@ class TestEvidenceChainPromotion:
             "code_commit": "c1", "dataset_version": "ds1",
             "configuration_hash": "cfg1", "engine_version": "e1",
             "evaluation_version": "ev1", "random_seeds": [1, 2, 3],
+            "seed_run_ids": {1: "run1", 2: "run2", 3: "run3"}, "run_id": "run1",
             "uncertainty": {"mse": 0.01}, "split_hash": "split1",
             "hypothesis_id": "h1", "question_id": "q1",
         }
